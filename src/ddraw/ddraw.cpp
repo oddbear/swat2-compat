@@ -856,7 +856,8 @@ HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRe
 
     if (isPrimary) {
         bool big = (dst.right - dst.left) * (dst.bottom - dst.top) > 200000;
-        if (big) DIAG("Primary %p FULL Blt dst=(%ld,%ld)-(%ld,%ld) src=(%ld,%ld)-(%ld,%ld) of %p %dx%d flags=%08lX",
+        static LONG nFull = 0;
+        if (big && nFull++ < 300) LogF("Primary %p FULL Blt dst=(%ld,%ld)-(%ld,%ld) src=(%ld,%ld)-(%ld,%ld) of %p %dx%d flags=%08lX",
                       this, dst.left, dst.top, dst.right, dst.bottom, sr.left, sr.top, sr.right, sr.bottom, src, src->width, src->height, flags);
         else DIAGB("Primary Blt dst=(%ld,%ld)-(%ld,%ld) src=(%ld,%ld)-(%ld,%ld) of %p flags=%08lX",
                    dst.left, dst.top, dst.right, dst.bottom, sr.left, sr.top, sr.right, sr.bottom, src, flags);
@@ -1117,8 +1118,14 @@ static LRESULT CALLBACK WatchProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     LRESULT r = CallWindowProcA(orig, h, msg, wp, lp);
     if (msg == WM_PAINT || msg == WM_ERASEBKGND || msg == WM_SIZE || msg == WM_MOVE || msg == WM_WINDOWPOSCHANGED) {
         AutoLock l;
-        if (g_primary && g_primary->clipper && g_primary->clipper->hwnd && !g_primary->locked && !g_primary->dcOut)
+        if (g_primary && g_primary->clipper && g_primary->clipper->hwnd && !g_primary->locked && !g_primary->dcOut) {
+            static LONG n = 0;
+            if (n++ < 200) LogF("repaint restore after msg %04X on %c", msg, h == g_primary->clipper->hwnd ? 'V' : 'F');
             g_primary->PresentAll();
+        } else {
+            static LONG n = 0;
+            if (n++ < 50) LogF("repaint restore skipped after msg %04X (primary=%p)", msg, g_primary);
+        }
     }
     if (msg == WM_NCDESTROY) {
         for (auto& w : g_watched) if (w.hwnd == h) { SetWindowLongPtrA(h, GWLP_WNDPROC, (LONG_PTR)w.orig); w.hwnd = nullptr; }
@@ -1319,7 +1326,12 @@ static BOOL WINAPI Hook_AnimatePalette(HPALETTE hp, UINT start, UINT n, const PA
     return r;
 }
 
+static void PatchModuleImportsFrom(HMODULE mod, const char* dll, const void* const* reals, const void* const* hooks, int count);
 static void PatchModuleImports(HMODULE mod, const void* const* reals, const void* const* hooks, int count)
+{
+    PatchModuleImportsFrom(mod, "gdi32.dll", reals, hooks, count);
+}
+static void PatchModuleImportsFrom(HMODULE mod, const char* dll, const void* const* reals, const void* const* hooks, int count)
 {
     BYTE* base = (BYTE*)mod;
     IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
@@ -1328,7 +1340,7 @@ static void PatchModuleImports(HMODULE mod, const void* const* reals, const void
     IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (!dir.VirtualAddress) return;
     for (IMAGE_IMPORT_DESCRIPTOR* d = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress); d->Name; d++) {
-        if (lstrcmpiA((char*)(base + d->Name), "gdi32.dll") != 0) continue;
+        if (lstrcmpiA((char*)(base + d->Name), dll) != 0) continue;
         for (IMAGE_THUNK_DATA* t = (IMAGE_THUNK_DATA*)(base + d->FirstThunk); t->u1.Function; t++) {
             for (int i = 0; i < count; i++) {
                 if ((const void*)t->u1.Function != reals[i]) continue;
@@ -1342,8 +1354,103 @@ static void PatchModuleImports(HMODULE mod, const void* const* reals, const void
     }
 }
 
+// ---------------------------------------------------------------------------
+// GDI drawing trace (diagnostics only; every hook just passes the call on).
+// Records when the game draws on its windows with GDI instead of DirectDraw.
+// ---------------------------------------------------------------------------
+typedef BOOL (WINAPI* BitBltFn)(HDC, int, int, int, int, HDC, int, int, DWORD);
+typedef BOOL (WINAPI* StretchBltFn)(HDC, int, int, int, int, HDC, int, int, int, int, DWORD);
+typedef BOOL (WINAPI* PatBltFn)(HDC, int, int, int, int, DWORD);
+typedef int  (WINAPI* SetDIBitsToDeviceFn)(HDC, int, int, DWORD, DWORD, int, int, UINT, UINT, const void*, const BITMAPINFO*, UINT);
+typedef int  (WINAPI* StretchDIBitsFn)(HDC, int, int, int, int, int, int, int, int, const void*, const BITMAPINFO*, UINT, DWORD);
+typedef int  (WINAPI* FillRectFn)(HDC, const RECT*, HBRUSH);
+typedef BOOL (WINAPI* InvalidateRectFn)(HWND, const RECT*, BOOL);
+typedef BOOL (WINAPI* RedrawWindowFn)(HWND, const RECT*, HRGN, UINT);
+static BitBltFn Real_BitBlt; static StretchBltFn Real_StretchBlt; static PatBltFn Real_PatBlt;
+static SetDIBitsToDeviceFn Real_SetDIBitsToDevice; static StretchDIBitsFn Real_StretchDIBits;
+static FillRectFn Real_FillRect; static InvalidateRectFn Real_InvalidateRect; static RedrawWindowFn Real_RedrawWindow;
+
+// 'V' = the map view (clipper window), 'F' = its frame, 'w' = another window, '-' = memory DC
+static char DcKind(HDC dc)
+{
+    if (!dc) return '0';
+    HWND w = WindowFromDC(dc);
+    if (!w) return '-';
+    HWND view = (g_primary && g_primary->clipper) ? g_primary->clipper->hwnd : nullptr;
+    if (w == view) return 'V';
+    if (view && w == GetAncestor(view, GA_ROOT)) return 'F';
+    if (view && IsChild(w, view)) return 'c';
+    return 'w';
+}
+static void TraceGdi(const char* fn, HDC dst, HDC src, int x, int y, int cx, int cy, DWORD extra)
+{
+    char kd = DcKind(dst);
+    if (kd == '-') return; // drawing into memory bitmaps is not interesting
+    static LONG n = 0;
+    if (n++ < 400) LogF("GDI %s dst=%c src=%c (%d,%d) %dx%d %08lX", fn, kd, src ? DcKind(src) : ' ', x, y, cx, cy, extra);
+}
+static BOOL WINAPI Hook_BitBlt(HDC d, int x, int y, int cx, int cy, HDC s, int sx, int sy, DWORD rop)
+{ TraceGdi("BitBlt", d, s, x, y, cx, cy, rop); return Real_BitBlt(d, x, y, cx, cy, s, sx, sy, rop); }
+static BOOL WINAPI Hook_StretchBlt(HDC d, int x, int y, int cx, int cy, HDC s, int sx, int sy, int sw, int sh, DWORD rop)
+{ TraceGdi("StretchBlt", d, s, x, y, cx, cy, rop); return Real_StretchBlt(d, x, y, cx, cy, s, sx, sy, sw, sh, rop); }
+static BOOL WINAPI Hook_PatBlt(HDC d, int x, int y, int cx, int cy, DWORD rop)
+{ TraceGdi("PatBlt", d, nullptr, x, y, cx, cy, rop); return Real_PatBlt(d, x, y, cx, cy, rop); }
+static int WINAPI Hook_SetDIBitsToDevice(HDC d, int x, int y, DWORD cx, DWORD cy, int sx, int sy, UINT a, UINT b, const void* bits, const BITMAPINFO* bi, UINT u)
+{ TraceGdi("SetDIBitsToDevice", d, nullptr, x, y, (int)cx, (int)cy, 0); return Real_SetDIBitsToDevice(d, x, y, cx, cy, sx, sy, a, b, bits, bi, u); }
+static int WINAPI Hook_StretchDIBits(HDC d, int x, int y, int cx, int cy, int sx, int sy, int sw, int sh, const void* bits, const BITMAPINFO* bi, UINT u, DWORD rop)
+{ TraceGdi("StretchDIBits", d, nullptr, x, y, cx, cy, rop); return Real_StretchDIBits(d, x, y, cx, cy, sx, sy, sw, sh, bits, bi, u, rop); }
+static int WINAPI Hook_FillRect(HDC d, const RECT* r, HBRUSH b)
+{ if (r) TraceGdi("FillRect", d, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, 0); return Real_FillRect(d, r, b); }
+static char WndKind(HWND w)
+{
+    HWND view = (g_primary && g_primary->clipper) ? g_primary->clipper->hwnd : nullptr;
+    if (!w) return '0';
+    if (w == view) return 'V';
+    if (view && w == GetAncestor(view, GA_ROOT)) return 'F';
+    return 'w';
+}
+static BOOL WINAPI Hook_InvalidateRect(HWND w, const RECT* r, BOOL erase)
+{
+    static LONG n = 0;
+    if (n++ < 200) LogF("InvalidateRect %c %s erase=%d", WndKind(w), r ? "rect" : "all", erase);
+    return Real_InvalidateRect(w, r, erase);
+}
+static BOOL WINAPI Hook_RedrawWindow(HWND w, const RECT* r, HRGN g, UINT f)
+{
+    static LONG n = 0;
+    if (n++ < 200) LogF("RedrawWindow %c flags=%04X", WndKind(w), f);
+    return Real_RedrawWindow(w, r, g, f);
+}
+
+static void InstallGdiTrace()
+{
+    HMODULE gdi = GetModuleHandleA("gdi32.dll"), usr = GetModuleHandleA("user32.dll");
+    if (!gdi || !usr || Real_BitBlt) return;
+    Real_BitBlt = (BitBltFn)GetProcAddress(gdi, "BitBlt");
+    Real_StretchBlt = (StretchBltFn)GetProcAddress(gdi, "StretchBlt");
+    Real_PatBlt = (PatBltFn)GetProcAddress(gdi, "PatBlt");
+    Real_SetDIBitsToDevice = (SetDIBitsToDeviceFn)GetProcAddress(gdi, "SetDIBitsToDevice");
+    Real_StretchDIBits = (StretchDIBitsFn)GetProcAddress(gdi, "StretchDIBits");
+    Real_FillRect = (FillRectFn)GetProcAddress(usr, "FillRect");
+    Real_InvalidateRect = (InvalidateRectFn)GetProcAddress(usr, "InvalidateRect");
+    Real_RedrawWindow = (RedrawWindowFn)GetProcAddress(usr, "RedrawWindow");
+    const void* greals[] = { (void*)Real_BitBlt, (void*)Real_StretchBlt, (void*)Real_PatBlt, (void*)Real_SetDIBitsToDevice, (void*)Real_StretchDIBits };
+    const void* ghooks[] = { (void*)Hook_BitBlt, (void*)Hook_StretchBlt, (void*)Hook_PatBlt, (void*)Hook_SetDIBitsToDevice, (void*)Hook_StretchDIBits };
+    const void* ureals[] = { (void*)Real_FillRect, (void*)Real_InvalidateRect, (void*)Real_RedrawWindow };
+    const void* uhooks[] = { (void*)Hook_FillRect, (void*)Hook_InvalidateRect, (void*)Hook_RedrawWindow };
+    const char* mods[] = { nullptr, "TileEngine.dll", "MFC42.DLL" };
+    for (const char* m : mods) {
+        HMODULE h = GetModuleHandleA(m);
+        if (!h) continue;
+        PatchModuleImportsFrom(h, "gdi32.dll", greals, ghooks, 5);
+        PatchModuleImportsFrom(h, "user32.dll", ureals, uhooks, 3);
+    }
+    LogF("GDI trace hooks installed");
+}
+
 static void InstallPaletteHooks()
 {
+    InstallGdiTrace();
     HMODULE gdi = GetModuleHandleA("gdi32.dll");
     if (!gdi) return;
     if (!Real_RealizePalette) {
