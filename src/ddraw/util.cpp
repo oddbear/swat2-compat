@@ -6,7 +6,7 @@
 #include <mmreg.h>
 #include <msacm.h>
 
-Config g_cfg = { false, true, false, true, 0, 100 };
+Config g_cfg = { false, true, false, true, 0, 0 };
 char   g_gameDir[MAX_PATH] = "";
 
 static CRITICAL_SECTION g_logLock;

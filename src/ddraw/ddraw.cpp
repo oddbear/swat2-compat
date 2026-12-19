@@ -398,8 +398,12 @@ void Surface::Present(const RECT* r)
         return;
     }
 
+    // Only ever draw into the game's own window. Without a clipper window a
+    // real 8-bit primary would be the whole desktop; drawing that onto a
+    // modern composited desktop paints over every other application.
     HWND hwnd = (clipper && clipper->hwnd) ? clipper->hwnd : nullptr;
-    HDC dc = hwnd ? GetDCEx(hwnd, nullptr, DCX_CACHE | DCX_CLIPSIBLINGS | DCX_CLIPCHILDREN) : ::GetDC(nullptr);
+    if (!hwnd || !IsWindowVisible(hwnd)) return;
+    HDC dc = GetDCEx(hwnd, nullptr, DCX_CACHE | DCX_CLIPSIBLINGS | DCX_CLIPCHILDREN);
     if (!dc) return;
     POINT dst = { area.left, area.top };
     if (hwnd) ScreenToClient(hwnd, &dst);
@@ -1016,7 +1020,8 @@ static DWORD WINAPI RefreshThread(LPVOID)
     for (;;) {
         Sleep(g_cfg.refreshMs);
         AutoLock l;
-        if (g_primary && !g_primary->locked && !g_primary->dcOut) g_primary->PresentAll();
+        if (g_primary && g_primary->clipper && g_primary->clipper->hwnd && !g_primary->locked && !g_primary->dcOut)
+            g_primary->PresentAll();
     }
 }
 
