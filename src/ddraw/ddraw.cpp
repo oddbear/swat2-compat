@@ -1062,22 +1062,29 @@ HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRe
 
     RECT sfull = { 0, 0, src->width, src->height };
     RECT sr = srcRect ? *srcRect : sfull;
-    if (!isPrimary && (dst.left < 0 || dst.top < 0 || dst.right > width || dst.bottom > height ||
-                       sr.left < 0 || sr.top < 0 || sr.right > src->width || sr.bottom > src->height)) {
+    // Like DirectDraw: a source rectangle outside the source surface, or a
+    // destination outside a surface without a clipper, makes the whole Blt
+    // fail with DDERR_INVALIDRECT (nothing is drawn). The game sometimes asks
+    // for a view beyond its map buffer; drawing part of it showed wrong map.
+    if (sr.left < 0 || sr.top < 0 || sr.right > src->width || sr.bottom > src->height ||
+        sr.right <= sr.left || sr.bottom <= sr.top ||
+        (!isPrimary && (dst.left < 0 || dst.top < 0 || dst.right > width || dst.bottom > height))) {
         static LONG n = 0;
-        if (n++ < 40) LogF("Blt out of bounds: dst=(%ld,%ld)-(%ld,%ld) on %dx%d, src=(%ld,%ld)-(%ld,%ld) of %dx%d flags=%08lX",
-                           dst.left, dst.top, dst.right, dst.bottom, width, height, sr.left, sr.top, sr.right, sr.bottom, src->width, src->height, flags);
+        if (n++ < 100) LogF("Blt rejected (DDERR_INVALIDRECT): dst=(%ld,%ld)-(%ld,%ld) on %dx%d%s, src=(%ld,%ld)-(%ld,%ld) of %dx%d",
+                            dst.left, dst.top, dst.right, dst.bottom, width, height, isPrimary ? " (screen)" : "",
+                            sr.left, sr.top, sr.right, sr.bottom, src->width, src->height);
+        return DDERR_INVALIDRECT;
     }
-    if (sr.left < 0 || sr.top < 0 || sr.right > src->width || sr.bottom > src->height || sr.right <= sr.left || sr.bottom <= sr.top) {
-        // Clamp the source and shrink the destination accordingly (unscaled case only).
-        RECT c;
-        if (!IntersectRect(&c, &sr, &sfull)) return DD_OK;
-        if ((sr.right - sr.left) == (dst.right - dst.left) && (sr.bottom - sr.top) == (dst.bottom - dst.top)) {
-            dst.left += c.left - sr.left; dst.top += c.top - sr.top;
-            dst.right -= sr.right - c.right; dst.bottom -= sr.bottom - c.bottom;
-            if (!IntersectRect(&clip, &clip, &dst)) return DD_OK;
-        }
-        sr = c;
+
+    // Diagnostics: screen updates copied from the map buffer at a different
+    // offset than the last full-view copy (strips of map in the wrong place).
+    if (isPrimary && src == g_largest && g_cfg.log) {
+        static LONG fdx = 0, fdy = 0, n = 0;
+        LONG dx = dst.left - sr.left, dy = dst.top - sr.top;
+        if ((dst.right - dst.left) * (dst.bottom - dst.top) > 200000) { fdx = dx; fdy = dy; }
+        else if ((dx != fdx || dy != fdy) && n++ < 300)
+            LogF("offset mismatch: update dst=(%ld,%ld)-(%ld,%ld) src=(%ld,%ld) offset (%ld,%ld), last full view (%ld,%ld)",
+                 dst.left, dst.top, dst.right, dst.bottom, sr.left, sr.top, dx, dy, fdx, fdy);
     }
 
     bool useKey = false;
