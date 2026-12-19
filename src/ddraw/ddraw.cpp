@@ -29,6 +29,7 @@ struct AutoLock { AutoLock() { EnterCriticalSection(&g_lock); } ~AutoLock() { Le
 static DDraw*   g_dd       = nullptr;  // the (single) DirectDraw object
 static Surface* g_primary  = nullptr;  // the current primary surface
 static void StartRefresh();
+static void SyncWindowOrigin();
 static void WatchWindow(HWND h);
 static void CheckDumpKey();
 static DWORD WINAPI DumpKeyThread(LPVOID);
@@ -377,9 +378,58 @@ bool Surface::GetClipRect(RECT* out)
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Window moves
+//
+// The primary holds the "screen" in desktop coordinates. On a real desktop,
+// moving a window moves its pixels with it, so the game never redraws after
+// a move. Emulate that: when the clipper window's client area has moved,
+// shift its saved contents in the primary by the same amount.
+// ---------------------------------------------------------------------------
+static HWND g_originHwnd = nullptr;
+static RECT g_originRect = {};  // last known client rect in screen coordinates
+
+static void SyncWindowOrigin()
+{
+    Surface* p = g_primary;
+    if (!p || (g_dd && g_dd->exclusive) || !p->clipper || !p->clipper->hwnd) return;
+    HWND h = p->clipper->hwnd;
+    if (!IsWindow(h) || IsIconic(h)) return;
+    RECT rc;
+    GetClientRect(h, &rc);
+    MapWindowPoints(h, nullptr, (POINT*)&rc, 2);
+    if (h != g_originHwnd) { g_originHwnd = h; g_originRect = rc; return; }
+    int dx = rc.left - g_originRect.left, dy = rc.top - g_originRect.top;
+    RECT old = g_originRect;
+    g_originRect = rc;
+    if (dx == 0 && dy == 0) return;
+
+    // Move the old client area's pixels to the new position.
+    RECT bounds = { 0, 0, p->width, p->height };
+    RECT srcR;
+    if (!IntersectRect(&srcR, &old, &bounds)) return;
+    RECT dstR = srcR;
+    OffsetRect(&dstR, dx, dy);
+    RECT clipped;
+    if (!IntersectRect(&clipped, &dstR, &bounds)) return;
+    srcR.left += clipped.left - dstR.left;  srcR.top += clipped.top - dstR.top;
+    srcR.right -= dstR.right - clipped.right; srcR.bottom -= dstR.bottom - clipped.bottom;
+    int w = clipped.right - clipped.left, hgt = clipped.bottom - clipped.top;
+    if (w <= 0 || hgt <= 0) return;
+    BYTE* tmp = new (std::nothrow) BYTE[(size_t)w * hgt];
+    if (!tmp) return;
+    for (int y = 0; y < hgt; y++)
+        memcpy(tmp + (size_t)y * w, p->bits + (size_t)(srcR.top + y) * p->pitch + srcR.left, w);
+    for (int y = 0; y < hgt; y++)
+        memcpy(p->bits + (size_t)(clipped.top + y) * p->pitch + clipped.left, tmp + (size_t)y * w, w);
+    delete[] tmp;
+    LogF("window moved by (%d,%d): shifted saved screen contents", dx, dy);
+}
+
 void Surface::Present(const RECT* r)
 {
     if (!isPrimary) return;
+    SyncWindowOrigin();
     RECT area = r ? *r : RECT{ 0, 0, width, height };
     RECT clip;
     if (!GetClipRect(&clip) || !IntersectRect(&area, &area, &clip)) { DIAGB("Present %p: nothing visible", this); return; }
@@ -584,6 +634,7 @@ HRESULT Surface::Lock(LPRECT r, LPDDSURFACEDESC d, DWORD, HANDLE)
 {
     if (!d) return DDERR_INVALIDPARAMS;
     EnterCriticalSection(&g_lock);
+    if (isPrimary) SyncWindowOrigin();
     RECT full = { 0, 0, width, height };
     RECT lr = r ? *r : full;
     if (!IntersectRect(&lr, &lr, &full)) { LeaveCriticalSection(&g_lock); return DDERR_INVALIDRECT; }
@@ -626,7 +677,7 @@ HRESULT Surface::GetDC(HDC* out)
     if (!out) return DDERR_INVALIDPARAMS;
     AutoLock l;
     if (dcOut) return DDERR_DCALREADYCREATED;
-    if (isPrimary) DIAG("Primary %p GetDC", this);
+    if (isPrimary) { SyncWindowOrigin(); DIAG("Primary %p GetDC", this); }
     if (!memDC) {
         memDC = CreateCompatibleDC(nullptr);
         oldBmp = (HBITMAP)SelectObject(memDC, dib);
@@ -720,6 +771,7 @@ static void BlitGeneric(Surface* d, const RECT& dst, const RECT& clip, Surface* 
 HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRect, DWORD flags, LPDDBLTFX fx)
 {
     AutoLock l;
+    if (isPrimary) SyncWindowOrigin();
     RECT full = { 0, 0, width, height };
     RECT dst = dstRect ? *dstRect : full;
 
@@ -1044,7 +1096,7 @@ static LRESULT CALLBACK WatchProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     for (auto& w : g_watched) if (w.hwnd == h) orig = w.orig;
     if (!orig) return DefWindowProcA(h, msg, wp, lp);
     LRESULT r = CallWindowProcA(orig, h, msg, wp, lp);
-    if (msg == WM_PAINT || msg == WM_ERASEBKGND || msg == WM_SIZE || msg == WM_WINDOWPOSCHANGED) {
+    if (msg == WM_PAINT || msg == WM_ERASEBKGND || msg == WM_SIZE || msg == WM_MOVE || msg == WM_WINDOWPOSCHANGED) {
         AutoLock l;
         if (g_primary && g_primary->clipper && g_primary->clipper->hwnd && !g_primary->locked && !g_primary->dcOut)
             g_primary->PresentAll();
