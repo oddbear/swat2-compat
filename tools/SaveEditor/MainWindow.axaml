@@ -1,0 +1,130 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:Swat2SaveEditor"
+        x:Class="Swat2SaveEditor.MainWindow"
+        x:DataType="local:MainViewModel"
+        Title="{Binding Title}" Width="1100" Height="760" MinWidth="820" MinHeight="560">
+  <Window.Styles>
+    <Style Selector="NumericUpDown">
+      <Setter Property="Minimum" Value="0" />
+      <Setter Property="FormatString" Value="0" />
+      <Setter Property="Increment" Value="1" />
+      <Setter Property="MinWidth" Value="130" />
+    </Style>
+    <Style Selector="TextBlock.label">
+      <Setter Property="VerticalAlignment" Value="Center" />
+      <Setter Property="Margin" Value="0,0,12,0" />
+    </Style>
+    <Style Selector="TextBlock.h">
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="FontSize" Value="15" />
+      <Setter Property="Margin" Value="0,14,0,6" />
+    </Style>
+  </Window.Styles>
+
+  <DockPanel Margin="12">
+    <!-- Top bar -->
+    <Grid DockPanel.Dock="Top" ColumnDefinitions="Auto,Auto,*,Auto,Auto,Auto" Margin="0,0,0,8">
+      <Button Grid.Column="0" Content="Open save…" Click="OnOpen" />
+      <Button Grid.Column="1" Content="Save" Click="OnSave" Margin="8,0,0,0" IsEnabled="{Binding IsLoaded}" />
+      <TextBlock Grid.Column="2" Text="{Binding FileInfo}" VerticalAlignment="Center" Margin="16,0" TextTrimming="CharacterEllipsis" />
+      <TextBlock Grid.Column="3" Text="Funds ($)" Classes="label" IsVisible="{Binding HasFunds}" />
+      <NumericUpDown Grid.Column="4" Value="{Binding Funds}" Maximum="100000000" Increment="1000" MinWidth="170"
+                     IsVisible="{Binding HasFunds}" />
+      <Button Grid.Column="5" Content="Reinstate all officers" Click="OnReinstateAll" Margin="12,0,0,0"
+              IsEnabled="{Binding IsLoaded}"
+              ToolTip.Tip="Clears suspension, recovery, termination and death for every officer, and restores full health." />
+    </Grid>
+
+    <Border DockPanel.Dock="Bottom" Padding="0,8,0,0">
+      <TextBlock Text="{Binding Message}" TextWrapping="Wrap" />
+    </Border>
+
+    <Grid ColumnDefinitions="300,12,*">
+      <!-- Officer list -->
+      <DockPanel Grid.Column="0">
+        <TextBox DockPanel.Dock="Top" Text="{Binding Filter}" PlaceholderText="Search name or status (e.g. Suspended)" Margin="0,0,0,8" />
+        <ListBox ItemsSource="{Binding Officers}" SelectedItem="{Binding Selected}">
+          <ListBox.ItemTemplate>
+            <DataTemplate x:DataType="local:OfficerViewModel">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Text="{Binding Name}" />
+                <TextBlock Grid.Column="1" Text="{Binding Status}" Opacity="0.7" Margin="8,0,0,0"
+                           FontWeight="{Binding HasProblem, Converter={x:Static local:Converters.BoldIf}}" />
+              </Grid>
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+      </DockPanel>
+
+      <!-- Officer details -->
+      <ScrollViewer Grid.Column="2" IsVisible="{Binding HasSelection}">
+        <StackPanel DataContext="{Binding Selected}" x:DataType="local:OfficerViewModel" Margin="0,0,12,0">
+          <DockPanel>
+            <Button DockPanel.Dock="Right" Content="Reinstate officer" Click="OnReinstate"
+                    ToolTip.Tip="Clears suspension, recovery, termination and death, and restores full health." />
+            <TextBlock Text="{Binding Name}" FontSize="22" FontWeight="SemiBold" VerticalAlignment="Center" />
+          </DockPanel>
+          <TextBlock Text="{Binding Status}" Opacity="0.8" Margin="0,2,0,0" />
+
+          <TextBlock Classes="h" Text="Status" />
+          <Grid ColumnDefinitions="Auto,Auto,32,Auto,Auto" RowDefinitions="Auto,Auto,Auto" RowSpacing="6">
+            <TextBlock Classes="label" Text="Suspended (0 = no)" />
+            <NumericUpDown Grid.Column="1" Value="{Binding Suspended}" Maximum="255" />
+            <TextBlock Grid.Column="3" Classes="label" Text="Recuperating (0 = no)" />
+            <NumericUpDown Grid.Column="4" Value="{Binding Recuperating}" Maximum="255" />
+            <CheckBox Grid.Row="1" Grid.ColumnSpan="2" Content="Terminated" IsChecked="{Binding Terminated}" />
+            <CheckBox Grid.Row="1" Grid.Column="3" Grid.ColumnSpan="2" Content="Deceased" IsChecked="{Binding Deceased}" />
+            <TextBlock Grid.Row="2" Classes="label" Text="Health (%)" />
+            <NumericUpDown Grid.Row="2" Grid.Column="1" Value="{Binding Health}" Maximum="100" />
+          </Grid>
+
+          <TextBlock Classes="h" Text="Personnel" />
+          <Grid ColumnDefinitions="Auto,Auto,32,Auto,Auto" RowDefinitions="Auto,Auto" RowSpacing="6">
+            <TextBlock Classes="label" Text="Hazard pay ($)" />
+            <NumericUpDown Grid.Column="1" Value="{Binding HazardPay}" Maximum="65535" Increment="50" />
+            <TextBlock Grid.Column="3" Classes="label" Text="Age" />
+            <NumericUpDown Grid.Column="4" Value="{Binding Age}" Maximum="99" />
+            <TextBlock Grid.Row="1" Classes="label" Text="Years of service" />
+            <NumericUpDown Grid.Row="1" Grid.Column="1" Value="{Binding Years}" Maximum="60" />
+          </Grid>
+
+          <TextBlock Classes="h" Text="Marksmanship (%)" />
+          <Grid ColumnDefinitions="Auto,Auto,32,Auto,Auto" RowDefinitions="Auto,Auto" RowSpacing="6">
+            <TextBlock Classes="label" Text="Colt 1911" />
+            <NumericUpDown Grid.Column="1" Value="{Binding Colt}" Maximum="100" />
+            <TextBlock Grid.Column="3" Classes="label" Text="MP5" />
+            <NumericUpDown Grid.Column="4" Value="{Binding Mp5}" Maximum="100" />
+            <TextBlock Grid.Row="1" Classes="label" Text="Shotgun" />
+            <NumericUpDown Grid.Row="1" Grid.Column="1" Value="{Binding Shotgun}" Maximum="100" />
+            <TextBlock Grid.Row="1" Grid.Column="3" Classes="label" Text="Sniper rifle" />
+            <NumericUpDown Grid.Row="1" Grid.Column="4" Value="{Binding SniperRifle}" Maximum="100" />
+          </Grid>
+
+          <TextBlock Classes="h" Text="Cross-training (%)" />
+          <Grid ColumnDefinitions="Auto,Auto,32,Auto,Auto" RowDefinitions="Auto,Auto,Auto" RowSpacing="6">
+            <TextBlock Classes="label" Text="Dynamic entry" />
+            <NumericUpDown Grid.Column="1" Value="{Binding DynamicEntry}" Maximum="100" />
+            <TextBlock Grid.Column="3" Classes="label" Text="Tear gas" />
+            <NumericUpDown Grid.Column="4" Value="{Binding TearGas}" Maximum="100" />
+            <TextBlock Grid.Row="1" Classes="label" Text="Rappelling" />
+            <NumericUpDown Grid.Row="1" Grid.Column="1" Value="{Binding Rappelling}" Maximum="100" />
+            <TextBlock Grid.Row="1" Grid.Column="3" Classes="label" Text="Hand-to-hand" />
+            <NumericUpDown Grid.Row="1" Grid.Column="4" Value="{Binding HandToHand}" Maximum="100" />
+            <TextBlock Grid.Row="2" Classes="label" Text="First aid" />
+            <NumericUpDown Grid.Row="2" Grid.Column="1" Value="{Binding FirstAid}" Maximum="100" />
+          </Grid>
+
+          <TextBlock Classes="h" Text="Certifications" />
+          <WrapPanel>
+            <CheckBox Content="Element leader" IsChecked="{Binding CertLeader}" Margin="0,0,16,0" />
+            <CheckBox Content="Sniper" IsChecked="{Binding CertSniper}" Margin="0,0,16,0" />
+            <CheckBox Content="Explosives" IsChecked="{Binding CertExplosives}" Margin="0,0,16,0" />
+            <CheckBox Content="EMT" IsChecked="{Binding CertEmt}" Margin="0,0,16,0" />
+            <CheckBox Content="K9" IsChecked="{Binding CertK9}" />
+          </WrapPanel>
+        </StackPanel>
+      </ScrollViewer>
+    </Grid>
+  </DockPanel>
+</Window>

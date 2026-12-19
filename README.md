@@ -57,6 +57,25 @@ powershell -ExecutionPolicy Bypass -File tools\missions.ps1 -Restore     # undo
 first change saves `swat.ini.missions-backup`; `-Restore` puts the mission
 record back and leaves your other settings alone. Saved games are not touched.
 
+## Save editor
+
+`Swat2SaveEditor.exe` (on the releases page; source in `tools/SaveEditor`)
+edits a SWAT campaign save (`save\*.ssg`):
+
+- campaign funds
+- officer status: suspended, recuperating, terminated, deceased, health
+  ("Reinstate officer" / "Reinstate all officers" clears all of these)
+- hazard pay, age, years of service
+- marksmanship, cross-training and certifications
+
+Open a save, change it, press Save. The first save keeps the original as
+`<name>.ssg.bak`. Only fixed-size values are changed in place, so the file
+keeps its size and everything else is left as it was. Load the save in the
+game afterwards. Terrorist campaign saves are not supported yet.
+
+To build it: `dotnet publish tools\SaveEditor -c Release -r win-x64
+--self-contained -p:PublishSingleFile=true` (.NET 10 SDK).
+
 ## Build
 
 Requires Visual Studio 2019 or later with the "Desktop development with C++"

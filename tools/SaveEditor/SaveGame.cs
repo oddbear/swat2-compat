@@ -1,0 +1,249 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+namespace Swat2SaveEditor;
+
+/// <summary>
+/// A SWAT 2 saved game (.ssg), edited in place.
+///
+/// The file is an MFC archive. Officers are COfficerUnit objects whose data
+/// lives in a TileEngine CDataObject "property table": a list of property
+/// types (0 = int32, 1 = string, 2 = uint16, 3 = byte) and offsets, followed
+/// by two copies of a fixed-size value block; the game reads the first copy.
+/// Only fixed-size values are changed, so the file keeps its exact size and
+/// every other byte stays as it was.
+/// </summary>
+public sealed class SaveGame
+{
+    public const int OfficerPropertyCount = 91;
+    // Property types of a SWAT officer (one digit per property), as written by the game.
+    const string OfficerTypes = "3311123333333333333333333333233333333333323333330033003313333333333333333333333333333333333";
+
+    // Campaign funds: the 29th value of the game-state block, 168 bytes after the save name.
+    const int FundsAfterName = 168;
+    // The first object (class CGun) follows the game-state block here.
+    const int FirstObjectAfterName = 199;
+    static readonly byte[] FirstObjectTag = { 0xFF, 0xFF, 0x00, 0x01, 0x04, 0x00, (byte)'C', (byte)'G', (byte)'u', (byte)'n' };
+
+    public string Path { get; }
+    public string Name { get; }
+    public int MissionNumber { get; }
+    public bool HasFunds => fundsOffset >= 0;
+    public IReadOnlyList<Officer> Officers => officers;
+    public bool IsModified { get; private set; }
+
+    readonly byte[] data;
+    readonly int fundsOffset = -1;
+    readonly List<Officer> officers = new();
+
+    public SaveGame(string path)
+    {
+        Path = path;
+        data = File.ReadAllBytes(path);
+        if (data.Length < 300 || BitConverter.ToInt32(data, 0) != 9)
+            throw new InvalidDataException("This is not a SWAT 2 saved game (unknown file version).");
+
+        int nameLen = data[4];
+        if (nameLen == 0xFF) throw new InvalidDataException("Unexpected save name format.");
+        Name = Encoding.Latin1.GetString(data, 5, nameLen);
+        int nameEnd = 5 + nameLen;
+        if (nameEnd + 8 <= data.Length) MissionNumber = BitConverter.ToInt32(data, nameEnd + 4);
+
+        if (nameEnd + FirstObjectAfterName + FirstObjectTag.Length <= data.Length &&
+            data.AsSpan(nameEnd + FirstObjectAfterName, FirstObjectTag.Length).SequenceEqual(FirstObjectTag))
+            fundsOffset = nameEnd + FundsAfterName;
+
+        FindOfficers();
+        if (officers.Count == 0)
+            throw new InvalidDataException("No SWAT officers found in this save. Only SWAT campaign saves are supported.");
+    }
+
+    public int Funds
+    {
+        get => HasFunds ? BitConverter.ToInt32(data, fundsOffset) : 0;
+        set
+        {
+            if (!HasFunds) throw new InvalidOperationException("Funds were not found in this save.");
+            if (value == Funds) return;
+            BitConverter.TryWriteBytes(data.AsSpan(fundsOffset, 4), value);
+            IsModified = true;
+        }
+    }
+
+    /// <summary>Writes the save back. The first time, the original is kept as "&lt;file&gt;.bak".</summary>
+    public string? Save()
+    {
+        string? backup = null;
+        string bak = Path + ".bak";
+        if (!File.Exists(bak)) { File.Copy(Path, bak); backup = bak; }
+        string tmp = Path + ".tmp";
+        File.WriteAllBytes(tmp, data);
+        File.Move(tmp, Path, overwrite: true);
+        IsModified = false;
+        return backup;
+    }
+
+    internal void MarkModified() => IsModified = true;
+    internal byte[] Bytes => data;
+
+    // ---------------------------------------------------------------------
+    // Property tables
+    // ---------------------------------------------------------------------
+    internal sealed class Table
+    {
+        public int Count;
+        public byte[] Types = Array.Empty<byte>();
+        public int[] Offsets = Array.Empty<int>();
+        public int ValuesOffset;      // first value block (the one the game reads)
+        public Dictionary<int, string> Strings = new();
+    }
+
+    void FindOfficers()
+    {
+        int pos = 0;
+        while (pos < data.Length - 32)
+        {
+            var t = TryReadTable(pos, out int end);
+            if (t == null) { pos++; continue; }
+            if (t.Count == OfficerPropertyCount && TypesMatch(t) && t.Strings.ContainsKey(Officer.PName))
+                officers.Add(new Officer(this, t));
+            pos = end;
+        }
+    }
+
+    static bool TypesMatch(Table t)
+    {
+        for (int i = 0; i < t.Count; i++) if (t.Types[i] != OfficerTypes[i] - '0') return false;
+        return true;
+    }
+
+    static int Size(byte type) => type switch { 0 or 1 => 4, 2 => 2, _ => 1 };
+
+    // Header: u32, u32, u8, u8 count, u32 dataSize, u8, u32, u8, u32 (24 bytes);
+    // then types[count], offsets[count] (u32), flags[count], count*2 bytes,
+    // two value blocks of dataSize bytes, then the string properties.
+    Table? TryReadTable(int s, out int end)
+    {
+        end = s;
+        if (s + 24 > data.Length) return null;
+        int count = data[s + 9];
+        int size = BitConverter.ToInt32(data, s + 10);
+        if (count < 2 || size <= 0 || size > 100_000) return null;
+        int o = s + 24;
+        if (o + count * 8 + 2L * size > data.Length) return null;
+        var types = data.AsSpan(o, count).ToArray();
+        foreach (var ty in types) if (ty > 3) return null;
+        o += count;
+        var offs = new int[count];
+        int expected = 0;
+        for (int i = 0; i < count; i++)
+        {
+            offs[i] = BitConverter.ToInt32(data, o + 4 * i);
+            if (offs[i] != expected) return null;
+            expected += Size(types[i]);
+        }
+        if (expected != size) return null;
+        o += 4 * count;
+        var flags = data.AsSpan(o, count).ToArray();
+        o += count + 2 * count;
+        var t = new Table { Count = count, Types = types, Offsets = offs, ValuesOffset = o };
+        o += 2 * size;
+        for (int i = 0; i < count; i++)
+        {
+            if (types[i] != 1) continue;
+            if (!TryReadCString(ref o, out var str)) return null;
+            if (flags[i] != 0 && !TryReadCString(ref o, out _)) return null;
+            t.Strings[i] = str;
+        }
+        end = o;
+        return t;
+    }
+
+    bool TryReadCString(ref int o, out string s)
+    {
+        s = "";
+        if (o >= data.Length) return false;
+        int n = data[o++];
+        if (n == 0xFF)
+        {
+            if (o + 2 > data.Length) return false;
+            n = BitConverter.ToUInt16(data, o); o += 2;
+            if (n == 0xFFFF)
+            {
+                if (o + 4 > data.Length) return false;
+                n = BitConverter.ToInt32(data, o); o += 4;
+            }
+        }
+        if (n < 0 || o + n > data.Length) return false;
+        s = Encoding.Latin1.GetString(data, o, n);
+        o += n;
+        return true;
+    }
+}
+
+/// <summary>One SWAT officer. Property numbers come from SWAT.exe's own use of them.</summary>
+public sealed class Officer
+{
+    // Property numbers (CDataObject indices) used by the game.
+    public const int PHealth = 1, PName = 4, PHazardPay = 5, PAge = 6, PYears = 7;
+    public const int PColt = 8, PMp5 = 9, PShotgun = 10, PSniperRifle = 11, PHandToHand = 12, PFirstAid = 13;
+    public const int PRecuperating = 22, PDeceased = 24, PTerminated = 46, PSuspended = 59;
+    public const int PDynamicEntry = 71, PRappelling = 72, PTearGas = 73;
+    public const int PCertLeader = 74, PCertSniper = 75, PCertExplosives = 76, PCertEmt = 77, PCertK9 = 78;
+
+    readonly SaveGame save;
+    readonly SaveGame.Table table;
+
+    internal Officer(SaveGame save, SaveGame.Table table) { this.save = save; this.table = table; }
+
+    public string Name => table.Strings.TryGetValue(PName, out var n) ? n : "?";
+
+    public int Get(int p)
+    {
+        int o = table.ValuesOffset + table.Offsets[p];
+        var d = save.Bytes;
+        return table.Types[p] switch
+        {
+            0 => BitConverter.ToInt32(d, o),
+            2 => BitConverter.ToUInt16(d, o),
+            3 => d[o],
+            _ => throw new InvalidOperationException("String properties are not editable."),
+        };
+    }
+
+    public void Set(int p, int value)
+    {
+        if (Get(p) == value) return;
+        int o = table.ValuesOffset + table.Offsets[p];
+        var d = save.Bytes;
+        switch (table.Types[p])
+        {
+            case 0: BitConverter.TryWriteBytes(d.AsSpan(o, 4), value); break;
+            case 2: BitConverter.TryWriteBytes(d.AsSpan(o, 2), (ushort)Math.Clamp(value, 0, ushort.MaxValue)); break;
+            case 3: d[o] = (byte)Math.Clamp(value, 0, 255); break;
+            default: throw new InvalidOperationException("String properties are not editable.");
+        }
+        save.MarkModified();
+    }
+
+    public bool IsSuspended => Get(PSuspended) != 0;
+    public bool IsRecuperating => Get(PRecuperating) != 0;
+    public bool IsTerminated => Get(PTerminated) != 0;
+    public bool IsDeceased => Get(PDeceased) != 0 || Get(PHealth) == 0;
+
+    public string Status =>
+        IsDeceased ? "Deceased" : IsTerminated ? "Terminated" : IsSuspended ? "Suspended" :
+        IsRecuperating ? "Recuperating" : "Available";
+
+    /// <summary>Clears suspension, recovery, termination and death, and restores full health.</summary>
+    public void Reinstate()
+    {
+        Set(PSuspended, 0);
+        Set(PRecuperating, 0);
+        Set(PTerminated, 0);
+        Set(PDeceased, 0);
+        if (Get(PHealth) < 100) Set(PHealth, 100);
+    }
+}

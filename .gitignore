@@ -19,3 +19,7 @@
 *.exp
 *.lib
 *.log
+
+# .NET build output
+bin/
+obj/
