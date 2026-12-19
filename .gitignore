@@ -1,26 +1,21 @@
-# Large, unmodified game assets (kept out of the repo)
-/Art/
-/Audio/
-/Movies/
-/Maps/
-/Mission/
-/MapConstructor/
-/USERMAP/
+# Only this project's own files belong in the repository. Everything else
+# (the game's files, if the repository sits in the game folder) is ignored.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/LICENSE
+!/COMPAT-FIXES.md
+!/ddraw.dll
+!/ddraw.ini
+!/src/
+!/tools/
 
-# User data / Steam-managed files
-/save/
-/steam_appid.txt
-installscript.vdf
-
-# Build output
+# Build output and diagnostics
 /src/**/build/
-/src/**/out/
 *.obj
 *.pdb
 *.ilk
 *.exp
 *.lib
 *.log
-ddraw_dump_*.bmp
-ddraw_dump/
-ddraw_dump.req

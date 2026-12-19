@@ -67,15 +67,15 @@ Right-click `SWAT.exe` → Properties → Compatibility → untick everything �
 Or run in PowerShell:
 
 ```powershell
-Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers' -Name 'D:\SteamLibrary\steamapps\common\Police Quest - SWAT 2\SWAT.exe'
+Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers' -Name '<game folder>\SWAT.exe'
 ```
 
 ## Rebuilding / re-applying
 
 ```bat
-src\ddraw\build.bat                 :: builds and installs ddraw.dll (needs VS 2019+ C++)
-python tools\patch_binaries.py      :: applies the byte patches (safe to re-run)
-python tools\patch_binaries.py --revert
+src\ddraw\build.bat "<game folder>"                 :: builds ddraw.dll and copies it there (needs VS 2019+ C++)
+python tools\patch_binaries.py "<game folder>"      :: applies the byte patches (safe to re-run)
+python tools\patch_binaries.py "<game folder>" --revert
 ```
 
 To uninstall everything, delete `ddraw.dll` and run the revert command. You

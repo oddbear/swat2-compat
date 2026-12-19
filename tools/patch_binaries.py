@@ -4,7 +4,10 @@ Every patch states the exact original bytes. The script refuses to touch a
 file whose bytes match neither the original nor the patched form, so it can
 safely be re-run (already-applied patches are skipped).
 
-Usage:  python tools/patch_binaries.py [--revert]
+Usage:  python tools/patch_binaries.py [GAME_DIR] [--revert]
+
+GAME_DIR defaults to the folder above this script (when the repository files
+are copied into the game folder).
 """
 import os
 import struct
@@ -45,9 +48,11 @@ def va_to_offset(data, va):
 
 def main():
     revert = "--revert" in sys.argv
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    game_dir = os.path.abspath(args[0]) if args else GAME_DIR
     files = {}
     for name, va, orig, new, desc in PATCHES:
-        path = os.path.join(GAME_DIR, name)
+        path = os.path.join(game_dir, name)
         if path not in files:
             with open(path, "rb") as f:
                 files[path] = bytearray(f.read())
