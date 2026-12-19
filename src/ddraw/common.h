@@ -20,6 +20,7 @@ struct Config {
     bool batch;            // collect screen updates and send them once per display refresh
     int  timerRes;         // request this Windows timer resolution in ms (0 = leave as is)
     bool exactTimers;      // deliver the game's window timers (>= 20 ms) on time
+    bool clampView;        // keep the game's map view inside its map buffer
 };
 
 extern Config g_cfg;

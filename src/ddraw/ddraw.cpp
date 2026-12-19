@@ -1785,6 +1785,97 @@ static LRESULT WINAPI Hook_DispatchMessageA(const MSG* m)
     if (m && m->message == WM_TIMER && !m->lParam) NoteTimerFired(m->wParam);
     return Real_DispatchMessageA(m);
 }
+// ---------------------------------------------------------------------------
+// Keep the map view inside the map buffer (clamp_view=1, the default)
+//
+// TileEngine's CViewPort copies the visible map from an offscreen map buffer
+// slightly larger than the view. With a large (maximized) window, a level can
+// start with the view placed partly past the end of that buffer; DirectDraw
+// refuses that copy and the screen keeps an old picture with new tiles drawn
+// over it. Before CViewPort::Refresh and CViewPort::Update(RECT*) run, move
+// the view position back inside the buffer, so the picture, the game's tile
+// updates and its mouse handling all agree. Scrolling later works as before.
+//   CViewPort: +0x04 CMapSurface*, +0x28/+0x2c view size, +0x30/+0x34 position
+//   CMapSurface: +0x70/+0x74 buffer origin, +0x88/+0x8c buffer size - 1
+// ---------------------------------------------------------------------------
+static void __stdcall ClampViewPort(BYTE* vp)
+{
+    __try {
+        BYTE* surf = *(BYTE**)(vp + 4);
+        if (!surf) return;
+        LONG vw = *(LONG*)(vp + 0x28), vh = *(LONG*)(vp + 0x2c);
+        LONG* pos = (LONG*)(vp + 0x30);
+        LONG ox = *(LONG*)(surf + 0x70), oy = *(LONG*)(surf + 0x74);
+        LONG bw = *(LONG*)(surf + 0x88) + 1, bh = *(LONG*)(surf + 0x8c) + 1;
+        LONG lim[2] = { bw - vw, bh - vh }, org[2] = { ox, oy };
+        for (int i = 0; i < 2; i++) {
+            if (lim[i] < 0) continue;
+            LONG rel = pos[i] - org[i];
+            LONG fixed = rel < 0 ? 0 : rel > lim[i] ? lim[i] : rel;
+            if (fixed != rel) {
+                static LONG n = 0;
+                if (n++ < 50) LogF("map view %c=%ld is outside the map buffer (0..%ld): moved to %ld",
+                                   i ? 'y' : 'x', rel, lim[i], fixed);
+                pos[i] = org[i] + fixed;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static BYTE* g_refreshTramp; static BYTE* g_updateTramp;
+static __declspec(naked) void Hook_ViewRefresh()
+{
+    __asm { push ecx
+            push ecx
+            call ClampViewPort
+            pop ecx
+            jmp g_refreshTramp }
+}
+static __declspec(naked) void Hook_ViewUpdateRect()
+{
+    __asm { push ecx
+            push ecx
+            call ClampViewPort
+            pop ecx
+            jmp g_updateTramp }
+}
+
+// Replace the first 5 bytes (sub esp,N / push ebx / push esi) of a function
+// with a jump to hook; returns a trampoline running those bytes and jumping back.
+static BYTE* DetourPrologue(BYTE* fn, const BYTE* expect, void* hook)
+{
+    if (memcmp(fn, expect, 5) != 0) return nullptr;
+    BYTE* t = (BYTE*)VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!t) return nullptr;
+    memcpy(t, fn, 5);
+    t[5] = 0xE9; *(LONG*)(t + 6) = (LONG)((fn + 5) - (t + 10));
+    DWORD old;
+    if (!VirtualProtect(fn, 5, PAGE_EXECUTE_READWRITE, &old)) return nullptr;
+    fn[0] = 0xE9; *(LONG*)(fn + 1) = (LONG)((BYTE*)hook - (fn + 5));
+    VirtualProtect(fn, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), fn, 5);
+    return t;
+}
+
+static void InstallViewClamp()
+{
+    static bool done = false;
+    if (done || !g_cfg.clampView) return;
+    HMODULE te = GetModuleHandleA("TileEngine.dll");
+    if (!te) return;
+    done = true;
+    BYTE* refresh = (BYTE*)GetProcAddress(te, "?Refresh@CViewPort@@QAEXXZ");
+    BYTE* update = (BYTE*)GetProcAddress(te, "?Update@CViewPort@@QAEXPAUtagRECT@@@Z");
+    static const BYTE refreshStart[5] = { 0x83, 0xEC, 0x20, 0x53, 0x56 };
+    static const BYTE updateStart[5] = { 0x83, 0xEC, 0x30, 0x53, 0x56 };
+    if (refresh && update) {
+        g_refreshTramp = DetourPrologue(refresh, refreshStart, (void*)Hook_ViewRefresh);
+        g_updateTramp = DetourPrologue(update, updateStart, (void*)Hook_ViewUpdateRect);
+    }
+    LogF("map view clamp: %s", g_refreshTramp && g_updateTramp ? "installed" :
+         (g_refreshTramp || g_updateTramp) ? "partly installed" : "not installed (unknown TileEngine.dll)");
+}
+
 static void InstallTimerHooks()
 {
     HMODULE usr = GetModuleHandleA("user32.dll");
@@ -1833,6 +1924,7 @@ static void InstallPaletteHooks()
 {
     if (g_cfg.log) InstallGdiTrace();
     if (g_cfg.perf || g_cfg.exactTimers) InstallTimerHooks();
+    InstallViewClamp();
     HMODULE gdi = GetModuleHandleA("gdi32.dll");
     if (!gdi) return;
     if (!Real_RealizePalette) {
