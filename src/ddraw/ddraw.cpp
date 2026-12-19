@@ -29,8 +29,9 @@ struct AutoLock { AutoLock() { EnterCriticalSection(&g_lock); } ~AutoLock() { Le
 static DDraw*   g_dd       = nullptr;  // the (single) DirectDraw object
 static Surface* g_primary  = nullptr;  // the current primary surface
 
-static LONG g_diag = 0; // limit noisy diagnostics
-#define DIAG(...) do { if (g_diag < 400) { g_diag++; LogF(__VA_ARGS__); } } while (0)
+static LONG g_diag = 0, g_diagBlt = 0; // limit noisy diagnostics
+#define DIAG(...) do { if (g_diag < 3000) { g_diag++; LogF(__VA_ARGS__); } } while (0)
+#define DIAGB(...) do { if (g_diagBlt < 60) { g_diagBlt++; LogF(__VA_ARGS__); } } while (0)
 
 static const DWORD SURFACE_MAGIC = 0x53574132; // 'SWA2'
 
@@ -371,7 +372,7 @@ void Surface::Present(const RECT* r)
     if (!isPrimary) return;
     RECT area = r ? *r : RECT{ 0, 0, width, height };
     RECT clip;
-    if (!GetClipRect(&clip) || !IntersectRect(&area, &area, &clip)) { DIAG("Present %p: nothing visible", this); return; }
+    if (!GetClipRect(&clip) || !IntersectRect(&area, &area, &clip)) { DIAGB("Present %p: nothing visible", this); return; }
 
     BMI256 bmi = {};
     bmi.h.biSize = sizeof(BITMAPINFOHEADER);
@@ -767,7 +768,7 @@ HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRe
         my = (fx->dwDDFX & DDBLTFX_MIRRORUPDOWN) != 0;
     }
 
-    if (isPrimary) DIAG("Primary %p Blt dst=(%ld,%ld)-(%ld,%ld) clip=(%ld,%ld)-(%ld,%ld) src=%p %dx%d flags=%08lX hwnd=%p",
+    if (isPrimary) DIAGB("Primary %p Blt dst=(%ld,%ld)-(%ld,%ld) clip=(%ld,%ld)-(%ld,%ld) src=%p %dx%d flags=%08lX hwnd=%p",
         this, dst.left, dst.top, dst.right, dst.bottom, clip.left, clip.top, clip.right, clip.bottom,
         src, src->width, src->height, flags, clipper ? clipper->hwnd : nullptr);
     BlitGeneric(this, dst, clip, src, sr, useKey, lo, hi, mx, my);
@@ -1002,6 +1003,8 @@ HRESULT DDraw::RestoreDisplayMode()
 typedef UINT(WINAPI* RealizePaletteFn)(HDC);
 typedef UINT(WINAPI* SetPaletteEntriesFn)(HPALETTE, UINT, UINT, const PALETTEENTRY*);
 typedef BOOL(WINAPI* AnimatePaletteFn)(HPALETTE, UINT, UINT, const PALETTEENTRY*);
+typedef HPALETTE(WINAPI* CreatePaletteFn)(const LOGPALETTE*);
+static CreatePaletteFn     Real_CreatePalette;
 static RealizePaletteFn    Real_RealizePalette;
 static SetPaletteEntriesFn Real_SetPaletteEntries;
 static AnimatePaletteFn    Real_AnimatePalette;
@@ -1022,10 +1025,28 @@ static void CaptureGdiPalette(HPALETTE hp)
     if (g_primary && !g_primary->palette) g_primary->PresentAll();
 }
 
+// The engine's ApplyPalette() builds a 256-entry logical palette with the
+// game's 236 colours in slots 10..245 flagged PC_NOCOLLAPSE (an "identity
+// palette"). On a palette device that became the hardware palette; take it
+// as the screen palette as soon as it is created.
+static HPALETTE WINAPI Hook_CreatePalette(const LOGPALETTE* lp)
+{
+    HPALETTE hp = Real_CreatePalette(lp);
+    if (hp && lp && lp->palNumEntries == 256) {
+        int nocollapse = 0;
+        for (int i = 10; i < 246; i++) if (lp->palPalEntry[i].peFlags & PC_NOCOLLAPSE) nocollapse++;
+        DIAG("GDI CreatePalette(256) -> %p nocollapse=%d [100]=%02X%02X%02X", hp, nocollapse,
+             lp->palPalEntry[100].peRed, lp->palPalEntry[100].peGreen, lp->palPalEntry[100].peBlue);
+        if (nocollapse > 200) CaptureGdiPalette(hp);
+    }
+    return hp;
+}
+
 static UINT WINAPI Hook_RealizePalette(HDC dc)
 {
     UINT r = Real_RealizePalette(dc);
     HPALETTE hp = (HPALETTE)GetCurrentObject(dc, OBJ_PAL);
+    DIAG("GDI RealizePalette(%p) pal=%p", dc, hp);
     if (hp && hp != (HPALETTE)GetStockObject(DEFAULT_PALETTE)) CaptureGdiPalette(hp);
     return r;
 }
@@ -1072,17 +1093,19 @@ static void InstallPaletteHooks()
     HMODULE gdi = GetModuleHandleA("gdi32.dll");
     if (!gdi) return;
     if (!Real_RealizePalette) {
+        Real_CreatePalette = (CreatePaletteFn)GetProcAddress(gdi, "CreatePalette");
         Real_RealizePalette = (RealizePaletteFn)GetProcAddress(gdi, "RealizePalette");
         Real_SetPaletteEntries = (SetPaletteEntriesFn)GetProcAddress(gdi, "SetPaletteEntries");
         Real_AnimatePalette = (AnimatePaletteFn)GetProcAddress(gdi, "AnimatePalette");
     }
-    const void* reals[] = { (void*)Real_RealizePalette, (void*)Real_SetPaletteEntries, (void*)Real_AnimatePalette };
-    const void* hooks[] = { (void*)Hook_RealizePalette, (void*)Hook_SetPaletteEntries, (void*)Hook_AnimatePalette };
+    const void* reals[] = { (void*)Real_RealizePalette, (void*)Real_SetPaletteEntries, (void*)Real_AnimatePalette, (void*)Real_CreatePalette };
+    const void* hooks[] = { (void*)Hook_RealizePalette, (void*)Hook_SetPaletteEntries, (void*)Hook_AnimatePalette, (void*)Hook_CreatePalette };
     // The game, its engine and MFC (which wraps CDC::RealizePalette).
     const char* mods[] = { nullptr, "TileEngine.dll", "MFC42.DLL", "SHW32.DLL", "Dino2d.dll", "Rdxcom.dll" };
     for (const char* m : mods) {
         HMODULE h = GetModuleHandleA(m);
-        if (h) PatchModuleImports(h, reals, hooks, 3);
+        LogF("palette hooks: %s %s", m ? m : "SWAT.exe", h ? "patched" : "not loaded");
+        if (h) PatchModuleImports(h, reals, hooks, 4);
     }
 }
 
