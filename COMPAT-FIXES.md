@@ -57,8 +57,9 @@ These changes make the Steam release of *Police Quest: SWAT 2* (1998) run on a
 * **Game speed.** The game paces itself with 50-80 ms window timers. Windows
   10/11 deliver them in ~15.6 ms steps (50 ms becomes 62.5 ms), so the game ran
   at about 80% speed; `timeBeginPeriod` no longer helps with window timers. With
-  `exact_timers=1` (default) timers of 20 ms or more are delivered on time by a
-  high-resolution timer thread, at most one pending tick per timer.
+  `exact_timers=1` (default), timers of 20 ms or more get a fast real Windows
+  timer whose ticks are passed on only when the game's interval has elapsed:
+  the average rate is exact and every tick is still a normal `WM_TIMER`.
 * Re-created palettes with unchanged colours no longer force a full redraw.
 * `perf=1` (with `log=1`) writes a timing line per second to `ddraw.log`.
 

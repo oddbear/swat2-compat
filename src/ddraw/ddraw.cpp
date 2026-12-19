@@ -1683,48 +1683,41 @@ static BOOL WINAPI Hook_RedrawWindow(HWND w, const RECT* r, HRGN g, UINT f)
 //
 // The game paces itself with window timers (SetTimer, 50-80 ms). Windows
 // 10/11 deliver those in ~15.6 ms steps (50 ms -> 62.5 ms), so the game runs
-// at about 80% speed, and timeBeginPeriod no longer changes that. Timers of
-// 20 ms or more set on a window without a callback are taken over: a
-// high-resolution timer thread posts WM_TIMER on time, with at most one
-// pending message per timer (like Windows, so a busy game is never flooded).
+// at about 80% speed, and timeBeginPeriod no longer changes that. For timers
+// of 20 ms or more on a window without a callback, a fast real Windows timer
+// is set instead, and each of its ticks is passed on to the window only when
+// the game's interval has elapsed. Ticks stay genuine, low-priority WM_TIMER
+// messages (whatever message loop handles them), and the average rate is
+// exact; single ticks may be up to ~8 ms early or late.
 // ---------------------------------------------------------------------------
 typedef UINT_PTR (WINAPI* SetTimerFn)(HWND, UINT_PTR, UINT, TIMERPROC);
 typedef BOOL (WINAPI* KillTimerFn)(HWND, UINT_PTR);
 typedef LRESULT (WINAPI* DispatchMessageAFn)(const MSG*);
 static SetTimerFn Real_SetTimer; static KillTimerFn Real_KillTimer; static DispatchMessageAFn Real_DispatchMessageA;
 
-struct GameTimer { HWND hwnd; UINT_PTR id; UINT ms; double next; double postedAt; bool pending; bool used; };
+struct GameTimer { HWND hwnd; UINT_PTR id; UINT ms; double next; bool used; };
 static GameTimer g_gameTimers[32];
 static CRITICAL_SECTION g_timerLock;
-static HANDLE g_timerWake = nullptr, g_timerThread = nullptr;
 
-static DWORD WINAPI GameTimerThread(LPVOID)
+static void CALLBACK ExactTimerProc(HWND h, UINT, UINT_PTR id, DWORD)
 {
-    // A high-resolution waitable timer (Windows 10 1803+) is precise to well
-    // under a millisecond; older systems fall back to a normal one.
-    HANDLE wt = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION*/, TIMER_ALL_ACCESS);
-    if (!wt) wt = CreateWaitableTimerW(nullptr, FALSE, nullptr);
-    for (;;) {
-        double t = NowMs(), due = t + 1000;
-        EnterCriticalSection(&g_timerLock);
-        for (auto& g : g_gameTimers) {
-            if (!g.used) continue;
-            if (g.next <= t) {
-                if (!g.pending || t - g.postedAt > 4.0 * g.ms) {
-                    if (PostMessageA(g.hwnd, WM_TIMER, g.id, 0)) { g.pending = true; g.postedAt = t; }
-                    else if (!IsWindow(g.hwnd)) { g.used = false; continue; }
-                }
-                g.next += g.ms;
-                if (g.next <= t) g.next = t + g.ms; // fell behind: do not try to catch up
-            }
-            if (g.next < due) due = g.next;
+    bool fire = false;
+    double t = NowMs();
+    EnterCriticalSection(&g_timerLock);
+    for (auto& g : g_gameTimers) {
+        if (!g.used || g.hwnd != h || g.id != id) continue;
+        // Deliver at the tick closest to the due time (ticks are ~15.6 ms apart).
+        if (t >= g.next - 7.8) {
+            fire = true;
+            g.next += g.ms;
+            if (g.next < t - g.ms) g.next = t + g.ms; // fell far behind: do not catch up
         }
-        LeaveCriticalSection(&g_timerLock);
-        LARGE_INTEGER rel; rel.QuadPart = -(LONGLONG)((due - NowMs()) * 10000.0);
-        if (rel.QuadPart > -1000) rel.QuadPart = -1000; // at least 0.1 ms
-        HANDLE hs[2] = { wt, g_timerWake };
-        if (wt && SetWaitableTimer(wt, &rel, 0, nullptr, nullptr, FALSE)) WaitForMultipleObjects(2, hs, FALSE, INFINITE);
-        else WaitForSingleObject(g_timerWake, (DWORD)(-rel.QuadPart / 10000) + 1);
+        break;
+    }
+    LeaveCriticalSection(&g_timerLock);
+    if (fire) {
+        NoteTimerFired(id);
+        SendMessageA(h, WM_TIMER, id, 0); // same thread: calls the window procedure directly
     }
 }
 
@@ -1735,17 +1728,13 @@ static UINT_PTR WINAPI Hook_SetTimer(HWND h, UINT_PTR id, UINT ms, TIMERPROC fn)
         GameTimer* slot = nullptr;
         for (auto& g : g_gameTimers) if (g.used && g.hwnd == h && g.id == id) slot = &g;
         if (!slot) for (auto& g : g_gameTimers) if (!g.used) { slot = &g; break; }
-        if (slot) {
-            *slot = GameTimer{ h, id, ms, NowMs() + ms, 0, false, true };
-            if (!g_timerThread) g_timerThread = CreateThread(nullptr, 0, GameTimerThread, nullptr, 0, nullptr);
-        }
+        if (slot) *slot = GameTimer{ h, id, ms, NowMs() + ms, true };
         LeaveCriticalSection(&g_timerLock);
-        if (slot) {
-            Real_KillTimer(h, id); // in case Windows had one with this id
-            SetEvent(g_timerWake);
+        if (slot && Real_SetTimer(h, id, USER_TIMER_MINIMUM, ExactTimerProc)) {
             NoteTimerSet(id, ms);
             return id ? id : 1;
         }
+        if (slot) { EnterCriticalSection(&g_timerLock); slot->used = false; LeaveCriticalSection(&g_timerLock); }
     }
     UINT_PTR r = Real_SetTimer(h, id, ms, fn);
     NoteTimerSet(h ? id : r, ms);
@@ -1753,20 +1742,15 @@ static UINT_PTR WINAPI Hook_SetTimer(HWND h, UINT_PTR id, UINT ms, TIMERPROC fn)
 }
 static BOOL WINAPI Hook_KillTimer(HWND h, UINT_PTR id)
 {
-    bool found = false;
     EnterCriticalSection(&g_timerLock);
-    for (auto& g : g_gameTimers) if (g.used && g.hwnd == h && g.id == id) { g.used = false; found = true; }
+    for (auto& g : g_gameTimers) if (g.used && g.hwnd == h && g.id == id) g.used = false;
     LeaveCriticalSection(&g_timerLock);
-    return found ? TRUE : Real_KillTimer(h, id);
+    return Real_KillTimer(h, id);
 }
 static LRESULT WINAPI Hook_DispatchMessageA(const MSG* m)
 {
-    if (m && m->message == WM_TIMER) {
-        NoteTimerFired(m->wParam);
-        EnterCriticalSection(&g_timerLock);
-        for (auto& g : g_gameTimers) if (g.used && g.hwnd == m->hwnd && g.id == m->wParam) g.pending = false;
-        LeaveCriticalSection(&g_timerLock);
-    }
+    // Count Windows' own timer deliveries (exact timers count in ExactTimerProc).
+    if (m && m->message == WM_TIMER && !m->lParam) NoteTimerFired(m->wParam);
     return Real_DispatchMessageA(m);
 }
 static void InstallTimerHooks()
@@ -1774,7 +1758,6 @@ static void InstallTimerHooks()
     HMODULE usr = GetModuleHandleA("user32.dll");
     if (!usr || Real_SetTimer) return;
     InitializeCriticalSection(&g_timerLock);
-    g_timerWake = CreateEventA(nullptr, FALSE, FALSE, nullptr);
     Real_SetTimer = (SetTimerFn)GetProcAddress(usr, "SetTimer");
     Real_KillTimer = (KillTimerFn)GetProcAddress(usr, "KillTimer");
     Real_DispatchMessageA = (DispatchMessageAFn)GetProcAddress(usr, "DispatchMessageA");
