@@ -21,3 +21,4 @@ installscript.vdf
 *.exp
 *.lib
 *.log
+ddraw_dump_*.bmp

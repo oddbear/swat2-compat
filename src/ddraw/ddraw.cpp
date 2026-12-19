@@ -29,6 +29,9 @@ struct AutoLock { AutoLock() { EnterCriticalSection(&g_lock); } ~AutoLock() { Le
 static DDraw*   g_dd       = nullptr;  // the (single) DirectDraw object
 static Surface* g_primary  = nullptr;  // the current primary surface
 static void StartRefresh();
+static void WatchWindow(HWND h);
+static void CheckDumpKey();
+static Surface* g_largest = nullptr; // largest offscreen surface (diagnostic dump)
 
 static LONG g_diag = 0, g_diagBlt = 0; // limit noisy diagnostics
 #define DIAG(...) do { if (g_diag < 3000) { g_diag++; LogF(__VA_ARGS__); } } while (0)
@@ -116,7 +119,12 @@ public:
     STDMETHOD(Initialize)(LPDIRECTDRAW, DWORD) override { return DDERR_ALREADYINITIALIZED; }
     STDMETHOD(IsClipListChanged)(BOOL* b) override { if (b) *b = FALSE; return DD_OK; }
     STDMETHOD(SetClipList)(LPRGNDATA, DWORD) override { return DD_OK; }
-    STDMETHOD(SetHWnd)(DWORD, HWND h) override { hwnd = h; LogF("Clipper::SetHWnd(%p)", h); return DD_OK; }
+    STDMETHOD(SetHWnd)(DWORD, HWND h) override {
+        hwnd = h;
+        LogF("Clipper::SetHWnd(%p)", h);
+        if (h) { WatchWindow(h); WatchWindow(GetAncestor(h, GA_ROOT)); }
+        return DD_OK;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -468,6 +476,7 @@ Surface::~Surface()
     if (clipper) clipper->Release();
     if (backBuffer) backBuffer->Release();
     if (g_primary == this) g_primary = nullptr;
+    if (g_largest == this) g_largest = nullptr;
     magic = 0;
 }
 
@@ -773,6 +782,7 @@ HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRe
         my = (fx->dwDDFX & DDBLTFX_MIRRORUPDOWN) != 0;
     }
 
+    if (isPrimary) CheckDumpKey();
     if (isPrimary) DIAGB("Primary %p Blt dst=(%ld,%ld)-(%ld,%ld) clip=(%ld,%ld)-(%ld,%ld) src=%p %dx%d flags=%08lX hwnd=%p",
         this, dst.left, dst.top, dst.right, dst.bottom, clip.left, clip.top, clip.right, clip.bottom,
         src, src->width, src->height, flags, clipper ? clipper->hwnd : nullptr);
@@ -867,6 +877,7 @@ HRESULT DDraw::CreateSurface(LPDDSURFACEDESC desc, LPDIRECTDRAWSURFACE* out, IUn
         }
         w = desc->dwWidth; h = desc->dwHeight;
         s->caps = caps ? caps : DDSCAPS_OFFSCREENPLAIN;
+        if (!g_largest || (int)(w * h) > g_largest->width * g_largest->height) g_largest = s;
         if (!(s->caps & (DDSCAPS_SYSTEMMEMORY | DDSCAPS_VIDEOMEMORY))) s->caps |= DDSCAPS_VIDEOMEMORY;
     }
 
@@ -1001,6 +1012,99 @@ HRESULT DDraw::RestoreDisplayMode()
     }
     modeW = modeH = 0;
     return DD_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Repaint handling
+//
+// The game draws the whole map once and afterwards only blits the tiles that
+// change, because on a real 8-bit desktop the screen *was* the primary
+// surface and kept its contents. Here, when Windows repaints the game window
+// (e.g. its frame paints its background over the map view, or another window
+// was on top), restore the map view from the emulated primary - right after
+// the game has handled the repaint, and only inside the clipper window.
+// ---------------------------------------------------------------------------
+struct WatchedWindow { HWND hwnd; WNDPROC orig; };
+static WatchedWindow g_watched[4];
+
+static LRESULT CALLBACK WatchProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    WNDPROC orig = nullptr;
+    for (auto& w : g_watched) if (w.hwnd == h) orig = w.orig;
+    if (!orig) return DefWindowProcA(h, msg, wp, lp);
+    LRESULT r = CallWindowProcA(orig, h, msg, wp, lp);
+    if (msg == WM_PAINT || msg == WM_ERASEBKGND || msg == WM_SIZE || msg == WM_WINDOWPOSCHANGED) {
+        AutoLock l;
+        if (g_primary && g_primary->clipper && g_primary->clipper->hwnd && !g_primary->locked && !g_primary->dcOut)
+            g_primary->PresentAll();
+    }
+    if (msg == WM_NCDESTROY) {
+        for (auto& w : g_watched) if (w.hwnd == h) { SetWindowLongPtrA(h, GWLP_WNDPROC, (LONG_PTR)w.orig); w.hwnd = nullptr; }
+    }
+    return r;
+}
+
+static void WatchWindow(HWND h)
+{
+    if (!h || !IsWindow(h)) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != GetCurrentProcessId()) return;
+    for (auto& w : g_watched) if (w.hwnd == h) return;
+    for (auto& w : g_watched) {
+        if (w.hwnd) continue;
+        w.orig = (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC);
+        w.hwnd = h;
+        SetWindowLongPtrA(h, GWLP_WNDPROC, (LONG_PTR)WatchProc);
+        LogF("watching window %p for repaints", h);
+        return;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic dump: Ctrl+F11 while the game draws writes the emulated screen
+// (map view area) and the game's largest off-screen surface as BMP files.
+// ---------------------------------------------------------------------------
+static void WriteBmp(const char* name, Surface* s, const RECT& r)
+{
+    char path[MAX_PATH];
+    lstrcpyA(path, g_gameDir);
+    lstrcatA(path, name);
+    int w = r.right - r.left, h = r.bottom - r.top, stride = (w + 3) & ~3;
+    if (w <= 0 || h <= 0) return;
+    BMI256 bmi = {};
+    bmi.h.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.h.biWidth = w; bmi.h.biHeight = h; bmi.h.biPlanes = 1; bmi.h.biBitCount = 8;
+    bmi.h.biClrUsed = 256; bmi.h.biSizeImage = stride * h;
+    BuildColorTable(bmi.c);
+    BITMAPFILEHEADER fh = {};
+    fh.bfType = 0x4D42;
+    fh.bfOffBits = sizeof(fh) + sizeof(bmi);
+    fh.bfSize = fh.bfOffBits + bmi.h.biSizeImage;
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD n;
+    WriteFile(f, &fh, sizeof(fh), &n, nullptr);
+    WriteFile(f, &bmi, sizeof(bmi), &n, nullptr);
+    BYTE pad[4] = {};
+    for (int y = r.bottom - 1; y >= r.top; y--) {
+        WriteFile(f, s->bits + (size_t)y * s->pitch + r.left, w, &n, nullptr);
+        if (stride > w) WriteFile(f, pad, stride - w, &n, nullptr);
+    }
+    CloseHandle(f);
+    LogF("dump: wrote %s (%dx%d)", name, w, h);
+}
+
+static void CheckDumpKey()
+{
+    static bool wasDown = false;
+    bool down = (GetAsyncKeyState(VK_F11) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000);
+    if (down && !wasDown && g_primary) {
+        RECT clip;
+        if (g_primary->GetClipRect(&clip)) WriteBmp("ddraw_dump_screen.bmp", g_primary, clip);
+        if (g_largest) WriteBmp("ddraw_dump_surface.bmp", g_largest, RECT{ 0, 0, g_largest->width, g_largest->height });
+    }
+    wasDown = down;
 }
 
 // ---------------------------------------------------------------------------
