@@ -1,0 +1,25 @@
+// SWAT 2 compatibility layer - shared declarations.
+#pragma once
+
+#define WIN32_LEAN_AND_MEAN
+#define INITGUID
+#include <windows.h>
+#include <ddraw.h>
+
+// ---------------------------------------------------------------------------
+// Configuration (read from ddraw.ini next to the game executable)
+// ---------------------------------------------------------------------------
+struct Config {
+    bool log;              // write ddraw.log
+    bool loadCodecs;       // register bundled Indeo video/audio codecs in-process
+    bool singleCpu;        // pin the process to one CPU core
+    bool fakeStaticColors; // force Windows' 20 static colours in windowed mode
+    int  fullscreenMode;   // 0 = stretch to window, 1 = change real display mode (32bpp)
+};
+
+extern Config g_cfg;
+extern char   g_gameDir[MAX_PATH];
+
+void LogF(const char* fmt, ...);
+void LoadConfig();
+void InstallLocalCodecs();

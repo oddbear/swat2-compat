@@ -1,0 +1,7 @@
+LIBRARY ddraw
+EXPORTS
+    DirectDrawCreate
+    DirectDrawCreateEx
+    DirectDrawCreateClipper
+    DirectDrawEnumerateA
+    DirectDrawEnumerateW

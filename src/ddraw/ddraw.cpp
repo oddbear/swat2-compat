@@ -1,0 +1,1026 @@
+// SWAT 2 compatibility layer - software DirectDraw for 8-bit palettized games.
+//
+// Police Quest: SWAT 2 (1998) renders its tactical map through DirectDraw in
+// DDSCL_NORMAL (windowed) mode and insists on an 8-bit (256 colour) desktop.
+// Modern Windows has no real 8-bit modes; it emulates them through the
+// "DWM8And16BitMitigation" shim, which is slow and has broken colours.
+//
+// This DLL replaces ddraw.dll for the game only. Every surface is an 8-bit
+// DIB section held in system memory; blits are done in software, and whenever
+// the game writes to the primary surface the affected area is converted with
+// the current palette and drawn into the target window with GDI. The desktop
+// can therefore stay at 32-bit colour.
+#include "common.h"
+#include <new>
+#include <utility>
+
+// ---------------------------------------------------------------------------
+// Forward declarations
+// ---------------------------------------------------------------------------
+class DDraw;
+class DDraw2;
+class Surface;
+class Palette;
+class Clipper;
+
+static CRITICAL_SECTION g_lock;
+struct AutoLock { AutoLock() { EnterCriticalSection(&g_lock); } ~AutoLock() { LeaveCriticalSection(&g_lock); } };
+
+static DDraw*   g_dd       = nullptr;  // the (single) DirectDraw object
+static Surface* g_primary  = nullptr;  // the current primary surface
+
+static const DWORD SURFACE_MAGIC = 0x53574132; // 'SWA2'
+
+// Windows' 20 static system colours (what the real 8-bit desktop always showed
+// in palette entries 0-9 and 246-255 for DDSCL_NORMAL applications).
+static const PALETTEENTRY kStatic[20] = {
+    {0x00,0x00,0x00,0},{0x80,0x00,0x00,0},{0x00,0x80,0x00,0},{0x80,0x80,0x00,0},
+    {0x00,0x00,0x80,0},{0x80,0x00,0x80,0},{0x00,0x80,0x80,0},{0xC0,0xC0,0xC0,0},
+    {0xC0,0xDC,0xC0,0},{0xA6,0xCA,0xF0,0},
+    {0xFF,0xFB,0xF0,0},{0xA0,0xA0,0xA4,0},{0x80,0x80,0x80,0},{0xFF,0x00,0x00,0},
+    {0x00,0xFF,0x00,0},{0xFF,0xFF,0x00,0},{0x00,0x00,0xFF,0},{0xFF,0x00,0xFF,0},
+    {0x00,0xFF,0xFF,0},{0xFF,0xFF,0xFF,0},
+};
+
+// ---------------------------------------------------------------------------
+// Palette
+// ---------------------------------------------------------------------------
+class Palette : public IDirectDrawPalette {
+public:
+    LONG         ref = 1;
+    DWORD        caps = 0;
+    PALETTEENTRY entries[256] = {};
+    DWORD        version = 1;
+
+    STDMETHOD(QueryInterface)(REFIID riid, LPVOID* ppv) override {
+        if (riid == IID_IUnknown || riid == IID_IDirectDrawPalette) { *ppv = this; AddRef(); return S_OK; }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    STDMETHOD_(ULONG, AddRef)() override { return InterlockedIncrement(&ref); }
+    STDMETHOD_(ULONG, Release)() override;
+    STDMETHOD(GetCaps)(LPDWORD c) override { if (!c) return DDERR_INVALIDPARAMS; *c = caps; return DD_OK; }
+    STDMETHOD(GetEntries)(DWORD, DWORD start, DWORD count, LPPALETTEENTRY e) override {
+        if (!e || start + count > 256) return DDERR_INVALIDPARAMS;
+        memcpy(e, entries + start, count * sizeof(PALETTEENTRY));
+        return DD_OK;
+    }
+    STDMETHOD(Initialize)(LPDIRECTDRAW, DWORD, LPPALETTEENTRY) override { return DDERR_ALREADYINITIALIZED; }
+    STDMETHOD(SetEntries)(DWORD, DWORD start, DWORD count, LPPALETTEENTRY e) override;
+};
+
+// ---------------------------------------------------------------------------
+// Clipper
+// ---------------------------------------------------------------------------
+class Clipper : public IDirectDrawClipper {
+public:
+    LONG ref = 1;
+    HWND hwnd = nullptr;
+
+    STDMETHOD(QueryInterface)(REFIID riid, LPVOID* ppv) override {
+        if (riid == IID_IUnknown || riid == IID_IDirectDrawClipper) { *ppv = this; AddRef(); return S_OK; }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    STDMETHOD_(ULONG, AddRef)() override { return InterlockedIncrement(&ref); }
+    STDMETHOD_(ULONG, Release)() override {
+        LONG r = InterlockedDecrement(&ref);
+        if (r == 0) delete this;
+        return r;
+    }
+    STDMETHOD(GetClipList)(LPRECT rect, LPRGNDATA data, LPDWORD size) override {
+        if (!size) return DDERR_INVALIDPARAMS;
+        RECT rc;
+        if (hwnd) {
+            GetClientRect(hwnd, &rc);
+            MapWindowPoints(hwnd, nullptr, (POINT*)&rc, 2);
+        } else {
+            SetRect(&rc, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        }
+        if (rect) IntersectRect(&rc, &rc, rect);
+        DWORD need = sizeof(RGNDATAHEADER) + sizeof(RECT);
+        if (!data) { *size = need; return DD_OK; }
+        if (*size < need) { *size = need; return DDERR_REGIONTOOSMALL; }
+        data->rdh.dwSize = sizeof(RGNDATAHEADER);
+        data->rdh.iType = RDH_RECTANGLES;
+        data->rdh.nCount = 1;
+        data->rdh.nRgnSize = sizeof(RECT);
+        data->rdh.rcBound = rc;
+        memcpy(data->Buffer, &rc, sizeof(RECT));
+        return DD_OK;
+    }
+    STDMETHOD(GetHWnd)(HWND* h) override { if (!h) return DDERR_INVALIDPARAMS; *h = hwnd; return DD_OK; }
+    STDMETHOD(Initialize)(LPDIRECTDRAW, DWORD) override { return DDERR_ALREADYINITIALIZED; }
+    STDMETHOD(IsClipListChanged)(BOOL* b) override { if (b) *b = FALSE; return DD_OK; }
+    STDMETHOD(SetClipList)(LPRGNDATA, DWORD) override { return DD_OK; }
+    STDMETHOD(SetHWnd)(DWORD, HWND h) override { hwnd = h; LogF("Clipper::SetHWnd(%p)", h); return DD_OK; }
+};
+
+// ---------------------------------------------------------------------------
+// DirectDraw object state
+// ---------------------------------------------------------------------------
+class DDraw : public IDirectDraw {
+public:
+    LONG    ref = 1;
+    DDraw2* dd2 = nullptr;
+    HWND    coopHwnd = nullptr;
+    DWORD   coopFlags = 0;
+    bool    exclusive = false;
+    DWORD   modeW = 0, modeH = 0;  // emulated display mode (0 = desktop)
+    bool    realModeChanged = false;
+
+    DWORD ScreenW() const { return modeW ? modeW : (DWORD)GetSystemMetrics(SM_CXSCREEN); }
+    DWORD ScreenH() const { return modeH ? modeH : (DWORD)GetSystemMetrics(SM_CYSCREEN); }
+
+    STDMETHOD(QueryInterface)(REFIID riid, LPVOID* ppv) override;
+    STDMETHOD_(ULONG, AddRef)() override { return InterlockedIncrement(&ref); }
+    STDMETHOD_(ULONG, Release)() override;
+    STDMETHOD(Compact)() override { return DD_OK; }
+    STDMETHOD(CreateClipper)(DWORD, LPDIRECTDRAWCLIPPER* out, IUnknown*) override {
+        if (!out) return DDERR_INVALIDPARAMS;
+        *out = new Clipper();
+        return DD_OK;
+    }
+    STDMETHOD(CreatePalette)(DWORD flags, LPPALETTEENTRY e, LPDIRECTDRAWPALETTE* out, IUnknown*) override;
+    STDMETHOD(CreateSurface)(LPDDSURFACEDESC desc, LPDIRECTDRAWSURFACE* out, IUnknown*) override;
+    STDMETHOD(DuplicateSurface)(LPDIRECTDRAWSURFACE, LPDIRECTDRAWSURFACE*) override { return DDERR_UNSUPPORTED; }
+    STDMETHOD(EnumDisplayModes)(DWORD, LPDDSURFACEDESC, LPVOID ctx, LPDDENUMMODESCALLBACK cb) override;
+    STDMETHOD(EnumSurfaces)(DWORD, LPDDSURFACEDESC, LPVOID, LPDDENUMSURFACESCALLBACK) override { return DDERR_UNSUPPORTED; }
+    STDMETHOD(FlipToGDISurface)() override { return DD_OK; }
+    STDMETHOD(GetCaps)(LPDDCAPS hw, LPDDCAPS hel) override;
+    STDMETHOD(GetDisplayMode)(LPDDSURFACEDESC d) override;
+    STDMETHOD(GetFourCCCodes)(LPDWORD n, LPDWORD) override { if (n) *n = 0; return DD_OK; }
+    STDMETHOD(GetGDISurface)(LPDIRECTDRAWSURFACE* s) override;
+    STDMETHOD(GetMonitorFrequency)(LPDWORD f) override { if (f) *f = 60; return DD_OK; }
+    STDMETHOD(GetScanLine)(LPDWORD l) override { if (l) *l = 0; return DDERR_UNSUPPORTED; }
+    STDMETHOD(GetVerticalBlankStatus)(LPBOOL b) override { if (b) *b = TRUE; return DD_OK; }
+    STDMETHOD(Initialize)(GUID*) override { return DDERR_ALREADYINITIALIZED; }
+    STDMETHOD(RestoreDisplayMode)() override;
+    STDMETHOD(SetCooperativeLevel)(HWND h, DWORD flags) override;
+    STDMETHOD(SetDisplayMode)(DWORD w, DWORD h, DWORD bpp) override;
+    STDMETHOD(WaitForVerticalBlank)(DWORD, HANDLE) override { return DD_OK; }
+};
+
+// IDirectDraw2 shares all state with DDraw; only SetDisplayMode differs and
+// GetAvailableVidMem is added.
+class DDraw2 : public IDirectDraw2 {
+public:
+    DDraw* dd;
+    explicit DDraw2(DDraw* d) : dd(d) {}
+    STDMETHOD(QueryInterface)(REFIID riid, LPVOID* ppv) override { return dd->QueryInterface(riid, ppv); }
+    STDMETHOD_(ULONG, AddRef)() override { return dd->AddRef(); }
+    STDMETHOD_(ULONG, Release)() override { return dd->Release(); }
+    STDMETHOD(Compact)() override { return dd->Compact(); }
+    STDMETHOD(CreateClipper)(DWORD a, LPDIRECTDRAWCLIPPER* b, IUnknown* c) override { return dd->CreateClipper(a, b, c); }
+    STDMETHOD(CreatePalette)(DWORD a, LPPALETTEENTRY b, LPDIRECTDRAWPALETTE* c, IUnknown* d) override { return dd->CreatePalette(a, b, c, d); }
+    STDMETHOD(CreateSurface)(LPDDSURFACEDESC a, LPDIRECTDRAWSURFACE* b, IUnknown* c) override { return dd->CreateSurface(a, b, c); }
+    STDMETHOD(DuplicateSurface)(LPDIRECTDRAWSURFACE a, LPDIRECTDRAWSURFACE* b) override { return dd->DuplicateSurface(a, b); }
+    STDMETHOD(EnumDisplayModes)(DWORD a, LPDDSURFACEDESC b, LPVOID c, LPDDENUMMODESCALLBACK d) override { return dd->EnumDisplayModes(a, b, c, d); }
+    STDMETHOD(EnumSurfaces)(DWORD a, LPDDSURFACEDESC b, LPVOID c, LPDDENUMSURFACESCALLBACK d) override { return dd->EnumSurfaces(a, b, c, d); }
+    STDMETHOD(FlipToGDISurface)() override { return dd->FlipToGDISurface(); }
+    STDMETHOD(GetCaps)(LPDDCAPS a, LPDDCAPS b) override { return dd->GetCaps(a, b); }
+    STDMETHOD(GetDisplayMode)(LPDDSURFACEDESC a) override { return dd->GetDisplayMode(a); }
+    STDMETHOD(GetFourCCCodes)(LPDWORD a, LPDWORD b) override { return dd->GetFourCCCodes(a, b); }
+    STDMETHOD(GetGDISurface)(LPDIRECTDRAWSURFACE* a) override { return dd->GetGDISurface(a); }
+    STDMETHOD(GetMonitorFrequency)(LPDWORD a) override { return dd->GetMonitorFrequency(a); }
+    STDMETHOD(GetScanLine)(LPDWORD a) override { return dd->GetScanLine(a); }
+    STDMETHOD(GetVerticalBlankStatus)(LPBOOL a) override { return dd->GetVerticalBlankStatus(a); }
+    STDMETHOD(Initialize)(GUID* a) override { return dd->Initialize(a); }
+    STDMETHOD(RestoreDisplayMode)() override { return dd->RestoreDisplayMode(); }
+    STDMETHOD(SetCooperativeLevel)(HWND a, DWORD b) override { return dd->SetCooperativeLevel(a, b); }
+    STDMETHOD(SetDisplayMode)(DWORD w, DWORD h, DWORD bpp, DWORD, DWORD) override { return dd->SetDisplayMode(w, h, bpp); }
+    STDMETHOD(WaitForVerticalBlank)(DWORD a, HANDLE b) override { return dd->WaitForVerticalBlank(a, b); }
+    STDMETHOD(GetAvailableVidMem)(LPDDSCAPS, LPDWORD total, LPDWORD freeMem) override {
+        if (total) *total = 256u << 20;
+        if (freeMem) *freeMem = 256u << 20;
+        return DD_OK;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Surface: an 8-bit top-down DIB section.
+// Implements IDirectDrawSurface3, whose vtable is a superset of v1/v2.
+// ---------------------------------------------------------------------------
+class Surface : public IDirectDrawSurface3 {
+public:
+    DWORD    magic = SURFACE_MAGIC;
+    LONG     ref = 1;
+    DWORD    caps = 0;
+    int      width = 0, height = 0, pitch = 0;
+    BYTE*    bits = nullptr;
+    HBITMAP  dib = nullptr;
+    HBITMAP  oldBmp = nullptr;
+    HDC      memDC = nullptr;
+    DWORD    dcPalVersion = 0;
+    bool     dcOut = false;
+    bool     hasSrcKey = false;
+    DDCOLORKEY srcKey = {};
+    bool     hasDestKey = false;
+    DDCOLORKEY destKey = {};
+    Palette* palette = nullptr;
+    Clipper* clipper = nullptr;
+    Surface* backBuffer = nullptr;   // attached back buffer (flipping chains)
+    bool     isPrimary = false;
+    RECT     lockRect = {};
+    bool     locked = false;
+
+    bool Create(int w, int h);
+    ~Surface();
+
+    void Present(const RECT* r);            // primary only: push area to the screen
+    void PresentAll();
+    bool GetClipRect(RECT* out);            // primary only: visible target area in surface coords
+    void SyncDCPalette();
+
+    STDMETHOD(QueryInterface)(REFIID riid, LPVOID* ppv) override;
+    STDMETHOD_(ULONG, AddRef)() override { return InterlockedIncrement(&ref); }
+    STDMETHOD_(ULONG, Release)() override;
+    STDMETHOD(AddAttachedSurface)(LPDIRECTDRAWSURFACE3 s) override;
+    STDMETHOD(AddOverlayDirtyRect)(LPRECT) override { return DDERR_UNSUPPORTED; }
+    STDMETHOD(Blt)(LPRECT dst, LPDIRECTDRAWSURFACE3 src, LPRECT srcRect, DWORD flags, LPDDBLTFX fx) override;
+    STDMETHOD(BltBatch)(LPDDBLTBATCH, DWORD, DWORD) override { return DDERR_UNSUPPORTED; }
+    STDMETHOD(BltFast)(DWORD x, DWORD y, LPDIRECTDRAWSURFACE3 src, LPRECT srcRect, DWORD flags) override;
+    STDMETHOD(DeleteAttachedSurface)(DWORD, LPDIRECTDRAWSURFACE3 s) override;
+    STDMETHOD(EnumAttachedSurfaces)(LPVOID ctx, LPDDENUMSURFACESCALLBACK cb) override;
+    STDMETHOD(EnumOverlayZOrders)(DWORD, LPVOID, LPDDENUMSURFACESCALLBACK) override { return DDERR_UNSUPPORTED; }
+    STDMETHOD(Flip)(LPDIRECTDRAWSURFACE3, DWORD) override;
+    STDMETHOD(GetAttachedSurface)(LPDDSCAPS c, LPDIRECTDRAWSURFACE3* out) override;
+    STDMETHOD(GetBltStatus)(DWORD) override { return DD_OK; }
+    STDMETHOD(GetCaps)(LPDDSCAPS c) override { if (!c) return DDERR_INVALIDPARAMS; c->dwCaps = caps; return DD_OK; }
+    STDMETHOD(GetClipper)(LPDIRECTDRAWCLIPPER* c) override {
+        if (!c) return DDERR_INVALIDPARAMS;
+        if (!clipper) { *c = nullptr; return DDERR_NOCLIPPERATTACHED; }
+        clipper->AddRef(); *c = clipper; return DD_OK;
+    }
+    STDMETHOD(GetColorKey)(DWORD flags, LPDDCOLORKEY k) override {
+        if (!k) return DDERR_INVALIDPARAMS;
+        if (flags & DDCKEY_SRCBLT) { if (!hasSrcKey) return DDERR_NOCOLORKEY; *k = srcKey; return DD_OK; }
+        if (flags & DDCKEY_DESTBLT) { if (!hasDestKey) return DDERR_NOCOLORKEY; *k = destKey; return DD_OK; }
+        return DDERR_UNSUPPORTED;
+    }
+    STDMETHOD(GetDC)(HDC* out) override;
+    STDMETHOD(GetFlipStatus)(DWORD) override { return DD_OK; }
+    STDMETHOD(GetOverlayPosition)(LPLONG, LPLONG) override { return DDERR_NOTAOVERLAYSURFACE; }
+    STDMETHOD(GetPalette)(LPDIRECTDRAWPALETTE* p) override {
+        if (!p) return DDERR_INVALIDPARAMS;
+        if (!palette) { *p = nullptr; return DDERR_NOPALETTEATTACHED; }
+        palette->AddRef(); *p = palette; return DD_OK;
+    }
+    STDMETHOD(GetPixelFormat)(LPDDPIXELFORMAT pf) override;
+    STDMETHOD(GetSurfaceDesc)(LPDDSURFACEDESC d) override;
+    STDMETHOD(Initialize)(LPDIRECTDRAW, LPDDSURFACEDESC) override { return DDERR_ALREADYINITIALIZED; }
+    STDMETHOD(IsLost)() override { return DD_OK; }
+    STDMETHOD(Lock)(LPRECT r, LPDDSURFACEDESC d, DWORD flags, HANDLE) override;
+    STDMETHOD(ReleaseDC)(HDC dc) override;
+    STDMETHOD(Restore)() override { return DD_OK; }
+    STDMETHOD(SetClipper)(LPDIRECTDRAWCLIPPER c) override {
+        Clipper* nc = static_cast<Clipper*>(c);
+        if (nc) nc->AddRef();
+        if (clipper) clipper->Release();
+        clipper = nc;
+        return DD_OK;
+    }
+    STDMETHOD(SetColorKey)(DWORD flags, LPDDCOLORKEY k) override {
+        if (flags & DDCKEY_SRCBLT) { hasSrcKey = k != nullptr; if (k) srcKey = *k; }
+        if (flags & DDCKEY_DESTBLT) { hasDestKey = k != nullptr; if (k) destKey = *k; }
+        return DD_OK;
+    }
+    STDMETHOD(SetOverlayPosition)(LONG, LONG) override { return DDERR_NOTAOVERLAYSURFACE; }
+    STDMETHOD(SetPalette)(LPDIRECTDRAWPALETTE p) override;
+    STDMETHOD(Unlock)(LPVOID) override;
+    STDMETHOD(UpdateOverlay)(LPRECT, LPDIRECTDRAWSURFACE3, LPRECT, DWORD, LPDDOVERLAYFX) override { return DDERR_NOTAOVERLAYSURFACE; }
+    STDMETHOD(UpdateOverlayDisplay)(DWORD) override { return DDERR_NOTAOVERLAYSURFACE; }
+    STDMETHOD(UpdateOverlayZOrder)(DWORD, LPDIRECTDRAWSURFACE3) override { return DDERR_NOTAOVERLAYSURFACE; }
+    STDMETHOD(GetDDInterface)(LPVOID* p) override { if (!p) return DDERR_INVALIDPARAMS; g_dd->AddRef(); *p = g_dd; return DD_OK; }
+    STDMETHOD(PageLock)(DWORD) override { return DD_OK; }
+    STDMETHOD(PageUnlock)(DWORD) override { return DD_OK; }
+    STDMETHOD(SetSurfaceDesc)(LPDDSURFACEDESC, DWORD) override { return DDERR_UNSUPPORTED; }
+};
+
+static Surface* AsSurface(void* p)
+{
+    Surface* s = static_cast<Surface*>(reinterpret_cast<IDirectDrawSurface3*>(p));
+    return (s && s->magic == SURFACE_MAGIC) ? s : nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Presentation helpers
+// ---------------------------------------------------------------------------
+struct BMI256 { BITMAPINFOHEADER h; RGBQUAD c[256]; };
+
+// Colour table used for presentation and for GDI access to surfaces.
+static void BuildColorTable(RGBQUAD out[256])
+{
+    Palette* p = g_primary ? g_primary->palette : nullptr;
+    for (int i = 0; i < 256; i++) {
+        PALETTEENTRY e = p ? p->entries[i] : PALETTEENTRY{ (BYTE)i, (BYTE)i, (BYTE)i, 0 };
+        out[i].rgbRed = e.peRed; out[i].rgbGreen = e.peGreen; out[i].rgbBlue = e.peBlue; out[i].rgbReserved = 0;
+    }
+    bool windowed = !(g_dd && g_dd->exclusive);
+    if (windowed && g_cfg.fakeStaticColors) {
+        for (int i = 0; i < 10; i++) {
+            const PALETTEENTRY& a = kStatic[i];
+            const PALETTEENTRY& b = kStatic[10 + i];
+            out[i]       = RGBQUAD{ a.peBlue, a.peGreen, a.peRed, 0 };
+            out[246 + i] = RGBQUAD{ b.peBlue, b.peGreen, b.peRed, 0 };
+        }
+    }
+}
+
+static DWORD PaletteVersion()
+{
+    return (g_primary && g_primary->palette) ? g_primary->palette->version : 0;
+}
+
+bool Surface::GetClipRect(RECT* out)
+{
+    RECT bounds = { 0, 0, width, height };
+    if (g_dd && g_dd->exclusive) { *out = bounds; return true; }
+    if (clipper && clipper->hwnd) {
+        if (!IsWindow(clipper->hwnd) || IsIconic(clipper->hwnd)) return false;
+        RECT rc;
+        GetClientRect(clipper->hwnd, &rc);
+        MapWindowPoints(clipper->hwnd, nullptr, (POINT*)&rc, 2);
+        return IntersectRect(out, &rc, &bounds) != FALSE;
+    }
+    *out = bounds;
+    return true;
+}
+
+void Surface::Present(const RECT* r)
+{
+    if (!isPrimary) return;
+    RECT area = r ? *r : RECT{ 0, 0, width, height };
+    RECT clip;
+    if (!GetClipRect(&clip) || !IntersectRect(&area, &area, &clip)) return;
+
+    BMI256 bmi = {};
+    bmi.h.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.h.biWidth = width;
+    bmi.h.biHeight = -height;
+    bmi.h.biPlanes = 1;
+    bmi.h.biBitCount = 8;
+    bmi.h.biCompression = BI_RGB;
+    bmi.h.biClrUsed = 256;
+    BuildColorTable(bmi.c);
+
+    if (g_dd && g_dd->exclusive && g_dd->coopHwnd) {
+        // Fullscreen: scale the whole emulated mode onto the window's client area.
+        HWND hwnd = g_dd->coopHwnd;
+        RECT cr;
+        GetClientRect(hwnd, &cr);
+        HDC dc = ::GetDC(hwnd);
+        SetStretchBltMode(dc, COLORONCOLOR);
+        StretchDIBits(dc, 0, 0, cr.right, cr.bottom, 0, 0, width, height, bits,
+                      (BITMAPINFO*)&bmi, DIB_RGB_COLORS, SRCCOPY);
+        ::ReleaseDC(hwnd, dc);
+        return;
+    }
+
+    HWND hwnd = (clipper && clipper->hwnd) ? clipper->hwnd : nullptr;
+    HDC dc = hwnd ? GetDCEx(hwnd, nullptr, DCX_CACHE | DCX_CLIPSIBLINGS | DCX_CLIPCHILDREN) : ::GetDC(nullptr);
+    if (!dc) return;
+    POINT dst = { area.left, area.top };
+    if (hwnd) ScreenToClient(hwnd, &dst);
+    int w = area.right - area.left, h = area.bottom - area.top;
+    StretchDIBits(dc, dst.x, dst.y, w, h, area.left, area.top, w, h, bits,
+                  (BITMAPINFO*)&bmi, DIB_RGB_COLORS, SRCCOPY);
+    ::ReleaseDC(hwnd, dc);
+}
+
+void Surface::PresentAll() { Present(nullptr); }
+
+// ---------------------------------------------------------------------------
+// Palette implementation
+// ---------------------------------------------------------------------------
+ULONG Palette::Release()
+{
+    LONG r = InterlockedDecrement(&ref);
+    if (r == 0) delete this;
+    return r;
+}
+
+HRESULT Palette::SetEntries(DWORD, DWORD start, DWORD count, LPPALETTEENTRY e)
+{
+    if (!e || start + count > 256) return DDERR_INVALIDPARAMS;
+    AutoLock l;
+    memcpy(entries + start, e, count * sizeof(PALETTEENTRY));
+    version++;
+    if (g_primary && g_primary->palette == this) g_primary->PresentAll();
+    return DD_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Surface implementation
+// ---------------------------------------------------------------------------
+bool Surface::Create(int w, int h)
+{
+    width = w; height = h;
+    pitch = (w + 3) & ~3;
+    BMI256 bmi = {};
+    bmi.h.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.h.biWidth = w;
+    bmi.h.biHeight = -h;
+    bmi.h.biPlanes = 1;
+    bmi.h.biBitCount = 8;
+    bmi.h.biCompression = BI_RGB;
+    bmi.h.biClrUsed = 256;
+    BuildColorTable(bmi.c);
+    void* p = nullptr;
+    dib = CreateDIBSection(nullptr, (BITMAPINFO*)&bmi, DIB_RGB_COLORS, &p, nullptr, 0);
+    if (!dib) return false;
+    bits = (BYTE*)p;
+    memset(bits, 0, (size_t)pitch * h);
+    return true;
+}
+
+Surface::~Surface()
+{
+    if (memDC) { SelectObject(memDC, oldBmp); DeleteDC(memDC); }
+    if (dib) DeleteObject(dib);
+    if (palette) palette->Release();
+    if (clipper) clipper->Release();
+    if (backBuffer) backBuffer->Release();
+    if (g_primary == this) g_primary = nullptr;
+    magic = 0;
+}
+
+HRESULT Surface::QueryInterface(REFIID riid, LPVOID* ppv)
+{
+    if (riid == IID_IUnknown || riid == IID_IDirectDrawSurface || riid == IID_IDirectDrawSurface2 ||
+        riid == IID_IDirectDrawSurface3) {
+        *ppv = this; AddRef(); return S_OK;
+    }
+    LogF("Surface::QueryInterface: unsupported interface {%08lX-...}", riid.Data1);
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+}
+
+ULONG Surface::Release()
+{
+    LONG r = InterlockedDecrement(&ref);
+    if (r == 0) { AutoLock l; delete this; }
+    return r;
+}
+
+HRESULT Surface::AddAttachedSurface(LPDIRECTDRAWSURFACE3 s)
+{
+    Surface* o = AsSurface(s);
+    if (!o) return DDERR_INVALIDPARAMS;
+    o->AddRef();
+    if (backBuffer) backBuffer->Release();
+    backBuffer = o;
+    return DD_OK;
+}
+
+HRESULT Surface::DeleteAttachedSurface(DWORD, LPDIRECTDRAWSURFACE3 s)
+{
+    Surface* o = AsSurface(s);
+    if (o && o == backBuffer) { backBuffer->Release(); backBuffer = nullptr; return DD_OK; }
+    return DDERR_SURFACENOTATTACHED;
+}
+
+HRESULT Surface::EnumAttachedSurfaces(LPVOID ctx, LPDDENUMSURFACESCALLBACK cb)
+{
+    if (!cb) return DDERR_INVALIDPARAMS;
+    if (backBuffer) {
+        DDSURFACEDESC d = {}; d.dwSize = sizeof(d);
+        backBuffer->GetSurfaceDesc(&d);
+        backBuffer->AddRef();
+        cb((LPDIRECTDRAWSURFACE)static_cast<IDirectDrawSurface3*>(backBuffer), &d, ctx);
+    }
+    return DD_OK;
+}
+
+HRESULT Surface::GetAttachedSurface(LPDDSCAPS c, LPDIRECTDRAWSURFACE3* out)
+{
+    if (!out) return DDERR_INVALIDPARAMS;
+    if (!backBuffer) return DDERR_NOTFOUND;
+    backBuffer->AddRef();
+    *out = backBuffer;
+    return DD_OK;
+}
+
+HRESULT Surface::Flip(LPDIRECTDRAWSURFACE3, DWORD)
+{
+    if (!isPrimary || !backBuffer) return DDERR_NOTFLIPPABLE;
+    AutoLock l;
+    // Swap the pixel storage so the back buffer keeps behaving like a page.
+    std::swap(bits, backBuffer->bits);
+    std::swap(dib, backBuffer->dib);
+    std::swap(memDC, backBuffer->memDC);
+    std::swap(oldBmp, backBuffer->oldBmp);
+    std::swap(dcPalVersion, backBuffer->dcPalVersion);
+    PresentAll();
+    return DD_OK;
+}
+
+HRESULT Surface::GetPixelFormat(LPDDPIXELFORMAT pf)
+{
+    if (!pf) return DDERR_INVALIDPARAMS;
+    memset(pf, 0, sizeof(*pf));
+    pf->dwSize = sizeof(DDPIXELFORMAT);
+    pf->dwFlags = DDPF_RGB | DDPF_PALETTEINDEXED8;
+    pf->dwRGBBitCount = 8;
+    return DD_OK;
+}
+
+HRESULT Surface::GetSurfaceDesc(LPDDSURFACEDESC d)
+{
+    if (!d) return DDERR_INVALIDPARAMS;
+    DWORD size = d->dwSize ? d->dwSize : sizeof(DDSURFACEDESC);
+    if (size > sizeof(DDSURFACEDESC)) size = sizeof(DDSURFACEDESC);
+    memset(d, 0, size);
+    d->dwSize = size;
+    d->dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PITCH | DDSD_PIXELFORMAT;
+    d->dwWidth = width;
+    d->dwHeight = height;
+    d->lPitch = pitch;
+    d->ddsCaps.dwCaps = caps;
+    GetPixelFormat(&d->ddpfPixelFormat);
+    if (hasSrcKey) { d->dwFlags |= DDSD_CKSRCBLT; d->ddckCKSrcBlt = srcKey; }
+    if (hasDestKey) { d->dwFlags |= DDSD_CKDESTBLT; d->ddckCKDestBlt = destKey; }
+    if (backBuffer) { d->dwFlags |= DDSD_BACKBUFFERCOUNT; d->dwBackBufferCount = 1; }
+    return DD_OK;
+}
+
+HRESULT Surface::Lock(LPRECT r, LPDDSURFACEDESC d, DWORD, HANDLE)
+{
+    if (!d) return DDERR_INVALIDPARAMS;
+    EnterCriticalSection(&g_lock);
+    RECT full = { 0, 0, width, height };
+    RECT lr = r ? *r : full;
+    if (!IntersectRect(&lr, &lr, &full)) { LeaveCriticalSection(&g_lock); return DDERR_INVALIDRECT; }
+    GetSurfaceDesc(d);
+    d->dwFlags |= DDSD_LPSURFACE;
+    d->lpSurface = bits + (size_t)lr.top * pitch + lr.left;
+    lockRect = lr;
+    locked = true;
+    if (memDC) GdiFlush();
+    LeaveCriticalSection(&g_lock);
+    return DD_OK;
+}
+
+HRESULT Surface::Unlock(LPVOID)
+{
+    AutoLock l;
+    if (locked && isPrimary) Present(&lockRect);
+    locked = false;
+    return DD_OK;
+}
+
+void Surface::SyncDCPalette()
+{
+    DWORD v = PaletteVersion() + (g_dd && g_dd->exclusive ? 0x80000000u : 0);
+    if (dcPalVersion == v) return;
+    RGBQUAD table[256];
+    BuildColorTable(table);
+    if (palette && !isPrimary) {
+        for (int i = 0; i < 256; i++)
+            table[i] = RGBQUAD{ palette->entries[i].peBlue, palette->entries[i].peGreen, palette->entries[i].peRed, 0 };
+    }
+    SetDIBColorTable(memDC, 0, 256, table);
+    dcPalVersion = v;
+}
+
+HRESULT Surface::GetDC(HDC* out)
+{
+    if (!out) return DDERR_INVALIDPARAMS;
+    AutoLock l;
+    if (dcOut) return DDERR_DCALREADYCREATED;
+    if (!memDC) {
+        memDC = CreateCompatibleDC(nullptr);
+        oldBmp = (HBITMAP)SelectObject(memDC, dib);
+    }
+    SyncDCPalette();
+    dcOut = true;
+    *out = memDC;
+    return DD_OK;
+}
+
+HRESULT Surface::ReleaseDC(HDC)
+{
+    AutoLock l;
+    if (!dcOut) return DDERR_NODC;
+    GdiFlush();
+    dcOut = false;
+    if (isPrimary) PresentAll();
+    return DD_OK;
+}
+
+HRESULT Surface::SetPalette(LPDIRECTDRAWPALETTE p)
+{
+    AutoLock l;
+    Palette* np = static_cast<Palette*>(p);
+    if (np) np->AddRef();
+    if (palette) palette->Release();
+    palette = np;
+    if (isPrimary) PresentAll();
+    return DD_OK;
+}
+
+// --- Blitting ---------------------------------------------------------------
+
+static inline bool KeyMatch(BYTE c, DWORD lo, DWORD hi) { return c >= lo && c <= hi; }
+
+// Generic 8-bit blit with optional stretching, mirroring and source colour key.
+// dst/src are full (unclipped) rectangles describing the mapping; clip is the
+// part of dst that may actually be written.
+static void BlitGeneric(Surface* d, const RECT& dst, const RECT& clip, Surface* s, const RECT& src,
+                        bool useKey, DWORD keyLo, DWORD keyHi, bool mirrorX, bool mirrorY)
+{
+    int dw = dst.right - dst.left, dh = dst.bottom - dst.top;
+    int sw = src.right - src.left, sh = src.bottom - src.top;
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+
+    // If source and destination share storage and overlap, copy the source first.
+    BYTE* sbits = s->bits;
+    int spitch = s->pitch;
+    int sx0 = src.left, sy0 = src.top;
+    BYTE* temp = nullptr;
+    if (s->bits == d->bits) {
+        RECT ov;
+        if (IntersectRect(&ov, &clip, &src)) {
+            temp = new (std::nothrow) BYTE[(size_t)sw * sh];
+            if (!temp) return;
+            for (int y = 0; y < sh; y++)
+                memcpy(temp + (size_t)y * sw, s->bits + (size_t)(src.top + y) * s->pitch + src.left, sw);
+            sbits = temp; spitch = sw; sx0 = 0; sy0 = 0;
+        }
+    }
+
+    const bool scale = (dw != sw) || (dh != sh);
+    for (int y = clip.top; y < clip.bottom; y++) {
+        int ry = y - dst.top;
+        int sy = scale ? (int)((long long)ry * sh / dh) : ry;
+        if (mirrorY) sy = sh - 1 - sy;
+        const BYTE* srow = sbits + (size_t)(sy0 + sy) * spitch + sx0;
+        BYTE* drow = d->bits + (size_t)y * d->pitch;
+        if (!scale && !mirrorX && !useKey) {
+            memcpy(drow + clip.left, srow + (clip.left - dst.left), clip.right - clip.left);
+            continue;
+        }
+        for (int x = clip.left; x < clip.right; x++) {
+            int rx = x - dst.left;
+            int sx = scale ? (int)((long long)rx * sw / dw) : rx;
+            if (mirrorX) sx = sw - 1 - sx;
+            BYTE c = srow[sx];
+            if (useKey && KeyMatch(c, keyLo, keyHi)) continue;
+            drow[x] = c;
+        }
+    }
+    delete[] temp;
+}
+
+HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRect, DWORD flags, LPDDBLTFX fx)
+{
+    AutoLock l;
+    RECT full = { 0, 0, width, height };
+    RECT dst = dstRect ? *dstRect : full;
+
+    RECT clip;
+    if (isPrimary) {
+        if (!GetClipRect(&clip)) return DD_OK;
+    } else {
+        clip = full;
+    }
+    if (!IntersectRect(&clip, &clip, &dst)) return DD_OK;
+
+    if (flags & DDBLT_COLORFILL) {
+        if (!fx) return DDERR_INVALIDPARAMS;
+        BYTE c = (BYTE)fx->dwFillColor;
+        for (int y = clip.top; y < clip.bottom; y++)
+            memset(bits + (size_t)y * pitch + clip.left, c, clip.right - clip.left);
+        if (isPrimary) Present(&clip);
+        return DD_OK;
+    }
+
+    Surface* src = AsSurface(srcIface);
+    if (!src) {
+        if (flags & (DDBLT_DEPTHFILL | DDBLT_ROP)) {
+            // ROP fills without a source (BLACKNESS/WHITENESS) - treat as fill with 0 / 255.
+            BYTE c = (fx && fx->dwROP == WHITENESS) ? 255 : 0;
+            for (int y = clip.top; y < clip.bottom; y++)
+                memset(bits + (size_t)y * pitch + clip.left, c, clip.right - clip.left);
+            if (isPrimary) Present(&clip);
+            return DD_OK;
+        }
+        LogF("Blt: no source, flags=%08lX", flags);
+        return DDERR_INVALIDPARAMS;
+    }
+
+    RECT sfull = { 0, 0, src->width, src->height };
+    RECT sr = srcRect ? *srcRect : sfull;
+    if (sr.left < 0 || sr.top < 0 || sr.right > src->width || sr.bottom > src->height || sr.right <= sr.left || sr.bottom <= sr.top) {
+        // Clamp the source and shrink the destination accordingly (unscaled case only).
+        RECT c;
+        if (!IntersectRect(&c, &sr, &sfull)) return DD_OK;
+        if ((sr.right - sr.left) == (dst.right - dst.left) && (sr.bottom - sr.top) == (dst.bottom - dst.top)) {
+            dst.left += c.left - sr.left; dst.top += c.top - sr.top;
+            dst.right -= sr.right - c.right; dst.bottom -= sr.bottom - c.bottom;
+            if (!IntersectRect(&clip, &clip, &dst)) return DD_OK;
+        }
+        sr = c;
+    }
+
+    bool useKey = false;
+    DWORD lo = 0, hi = 0;
+    if (flags & DDBLT_KEYSRCOVERRIDE) {
+        if (fx) { useKey = true; lo = fx->ddckSrcColorkey.dwColorSpaceLowValue; hi = fx->ddckSrcColorkey.dwColorSpaceHighValue; }
+    } else if ((flags & DDBLT_KEYSRC) && src->hasSrcKey) {
+        useKey = true; lo = src->srcKey.dwColorSpaceLowValue; hi = src->srcKey.dwColorSpaceHighValue;
+    }
+    if (hi < lo) hi = lo;
+    if (flags & (DDBLT_KEYDEST | DDBLT_KEYDESTOVERRIDE)) LogF("Blt: destination colour key not supported");
+
+    bool mx = false, my = false;
+    if ((flags & DDBLT_DDFX) && fx) {
+        mx = (fx->dwDDFX & DDBLTFX_MIRRORLEFTRIGHT) != 0;
+        my = (fx->dwDDFX & DDBLTFX_MIRRORUPDOWN) != 0;
+    }
+
+    BlitGeneric(this, dst, clip, src, sr, useKey, lo, hi, mx, my);
+    if (isPrimary) Present(&clip);
+    return DD_OK;
+}
+
+HRESULT Surface::BltFast(DWORD x, DWORD y, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRect, DWORD flags)
+{
+    Surface* src = AsSurface(srcIface);
+    if (!src) return DDERR_INVALIDPARAMS;
+    RECT sfull = { 0, 0, src->width, src->height };
+    RECT sr = srcRect ? *srcRect : sfull;
+    RECT dst = { (LONG)x, (LONG)y, (LONG)x + (sr.right - sr.left), (LONG)y + (sr.bottom - sr.top) };
+    DWORD bflags = 0;
+    if (flags & DDBLTFAST_SRCCOLORKEY) bflags |= DDBLT_KEYSRC;
+    if (flags & DDBLTFAST_DESTCOLORKEY) bflags |= DDBLT_KEYDEST;
+    return Blt(&dst, srcIface, &sr, bflags, nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// DirectDraw implementation
+// ---------------------------------------------------------------------------
+HRESULT DDraw::QueryInterface(REFIID riid, LPVOID* ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_IDirectDraw) { *ppv = this; AddRef(); return S_OK; }
+    if (riid == IID_IDirectDraw2) {
+        if (!dd2) dd2 = new DDraw2(this);
+        *ppv = dd2; AddRef(); return S_OK;
+    }
+    LogF("DDraw::QueryInterface: unsupported interface {%08lX-...}", riid.Data1);
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+}
+
+ULONG DDraw::Release()
+{
+    LONG r = InterlockedDecrement(&ref);
+    if (r == 0) {
+        RestoreDisplayMode();
+        delete dd2;
+        if (g_dd == this) g_dd = nullptr;
+        delete this;
+    }
+    return r;
+}
+
+HRESULT DDraw::CreatePalette(DWORD flags, LPPALETTEENTRY e, LPDIRECTDRAWPALETTE* out, IUnknown*)
+{
+    if (!out) return DDERR_INVALIDPARAMS;
+    Palette* p = new Palette();
+    p->caps = flags;
+    if (e) memcpy(p->entries, e, sizeof(p->entries));
+    *out = p;
+    LogF("CreatePalette(flags=%08lX)", flags);
+    return DD_OK;
+}
+
+HRESULT DDraw::CreateSurface(LPDDSURFACEDESC desc, LPDIRECTDRAWSURFACE* out, IUnknown*)
+{
+    if (!desc || !out) return DDERR_INVALIDPARAMS;
+    AutoLock l;
+    DWORD caps = (desc->dwFlags & DDSD_CAPS) ? desc->ddsCaps.dwCaps : 0;
+
+    if ((desc->dwFlags & DDSD_PIXELFORMAT) && desc->ddpfPixelFormat.dwRGBBitCount &&
+        desc->ddpfPixelFormat.dwRGBBitCount != 8) {
+        LogF("CreateSurface: unsupported pixel format %lu bpp", desc->ddpfPixelFormat.dwRGBBitCount);
+        return DDERR_INVALIDPIXELFORMAT;
+    }
+
+    Surface* s = new Surface();
+    int w, h;
+    if (caps & DDSCAPS_PRIMARYSURFACE) {
+        if (exclusive) {
+            w = ScreenW(); h = ScreenH();
+        } else {
+            // Cover the whole (non-negative part of the) virtual desktop so
+            // primary coordinates equal screen coordinates.
+            w = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            h = GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if (w < (int)ScreenW()) w = ScreenW();
+            if (h < (int)ScreenH()) h = ScreenH();
+        }
+        s->isPrimary = true;
+        s->caps = caps | DDSCAPS_VISIBLE | DDSCAPS_VIDEOMEMORY;
+    } else {
+        if (!(desc->dwFlags & DDSD_WIDTH) || !(desc->dwFlags & DDSD_HEIGHT) || !desc->dwWidth || !desc->dwHeight) {
+            delete s;
+            return DDERR_INVALIDPARAMS;
+        }
+        w = desc->dwWidth; h = desc->dwHeight;
+        s->caps = caps ? caps : DDSCAPS_OFFSCREENPLAIN;
+        if (!(s->caps & (DDSCAPS_SYSTEMMEMORY | DDSCAPS_VIDEOMEMORY))) s->caps |= DDSCAPS_VIDEOMEMORY;
+    }
+
+    if (!s->Create(w, h)) {
+        LogF("CreateSurface: CreateDIBSection(%d x %d) failed", w, h);
+        delete s;
+        return DDERR_OUTOFMEMORY;
+    }
+    if (desc->dwFlags & DDSD_CKSRCBLT) { s->hasSrcKey = true; s->srcKey = desc->ddckCKSrcBlt; }
+    if (desc->dwFlags & DDSD_CKDESTBLT) { s->hasDestKey = true; s->destKey = desc->ddckCKDestBlt; }
+
+    if (s->isPrimary) {
+        g_primary = s;
+        if ((desc->dwFlags & DDSD_BACKBUFFERCOUNT) && desc->dwBackBufferCount) {
+            Surface* bb = new Surface();
+            bb->caps = DDSCAPS_BACKBUFFER | DDSCAPS_VIDEOMEMORY;
+            if (bb->Create(w, h)) s->backBuffer = bb; else delete bb;
+        }
+    }
+    LogF("CreateSurface(flags=%08lX caps=%08lX) -> %p %dx%d%s", desc->dwFlags, caps, s, w, h, s->isPrimary ? " PRIMARY" : "");
+    *out = (LPDIRECTDRAWSURFACE)static_cast<IDirectDrawSurface3*>(s);
+    return DD_OK;
+}
+
+HRESULT DDraw::EnumDisplayModes(DWORD, LPDDSURFACEDESC, LPVOID ctx, LPDDENUMMODESCALLBACK cb)
+{
+    if (!cb) return DDERR_INVALIDPARAMS;
+    const DWORD modes[][2] = { {640, 480}, {800, 600}, {1024, 768}, {1280, 1024},
+                               {(DWORD)GetSystemMetrics(SM_CXSCREEN), (DWORD)GetSystemMetrics(SM_CYSCREEN)} };
+    for (auto& m : modes) {
+        DDSURFACEDESC d = {};
+        d.dwSize = sizeof(d);
+        d.dwFlags = DDSD_WIDTH | DDSD_HEIGHT | DDSD_PITCH | DDSD_PIXELFORMAT | DDSD_REFRESHRATE;
+        d.dwWidth = m[0]; d.dwHeight = m[1]; d.lPitch = m[0]; d.dwRefreshRate = 60;
+        d.ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
+        d.ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_PALETTEINDEXED8;
+        d.ddpfPixelFormat.dwRGBBitCount = 8;
+        if (cb(&d, ctx) == DDENUMRET_CANCEL) break;
+    }
+    return DD_OK;
+}
+
+HRESULT DDraw::GetCaps(LPDDCAPS hw, LPDDCAPS hel)
+{
+    LPDDCAPS list[2] = { hw, hel };
+    for (LPDDCAPS c : list) {
+        if (!c) continue;
+        DWORD size = c->dwSize ? c->dwSize : sizeof(DDCAPS);
+        if (size > sizeof(DDCAPS)) size = sizeof(DDCAPS);
+        memset(c, 0, size);
+        c->dwSize = size;
+        c->dwCaps = DDCAPS_BLT | DDCAPS_BLTCOLORFILL | DDCAPS_BLTSTRETCH | DDCAPS_COLORKEY | DDCAPS_PALETTE | DDCAPS_CANBLTSYSMEM;
+        c->dwCKeyCaps = DDCKEYCAPS_SRCBLT;
+        c->dwFXCaps = DDFXCAPS_BLTMIRRORLEFTRIGHT | DDFXCAPS_BLTMIRRORUPDOWN | DDFXCAPS_BLTSTRETCHX | DDFXCAPS_BLTSTRETCHY;
+        c->dwPalCaps = DDPCAPS_8BIT | DDPCAPS_PRIMARYSURFACE;
+        c->dwVidMemTotal = 256u << 20;
+        c->dwVidMemFree = 256u << 20;
+        c->ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE | DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY |
+                            DDSCAPS_VIDEOMEMORY | DDSCAPS_PALETTE | DDSCAPS_FLIP | DDSCAPS_BACKBUFFER;
+    }
+    return DD_OK;
+}
+
+HRESULT DDraw::GetDisplayMode(LPDDSURFACEDESC d)
+{
+    if (!d) return DDERR_INVALIDPARAMS;
+    DWORD size = d->dwSize ? d->dwSize : sizeof(DDSURFACEDESC);
+    if (size > sizeof(DDSURFACEDESC)) size = sizeof(DDSURFACEDESC);
+    memset(d, 0, size);
+    d->dwSize = size;
+    d->dwFlags = DDSD_WIDTH | DDSD_HEIGHT | DDSD_PITCH | DDSD_PIXELFORMAT | DDSD_REFRESHRATE;
+    d->dwWidth = ScreenW(); d->dwHeight = ScreenH();
+    d->lPitch = d->dwWidth;
+    d->dwRefreshRate = 60;
+    d->ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
+    d->ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_PALETTEINDEXED8;
+    d->ddpfPixelFormat.dwRGBBitCount = 8;
+    return DD_OK;
+}
+
+HRESULT DDraw::GetGDISurface(LPDIRECTDRAWSURFACE* s)
+{
+    if (!s) return DDERR_INVALIDPARAMS;
+    if (!g_primary) return DDERR_NOTFOUND;
+    g_primary->AddRef();
+    *s = (LPDIRECTDRAWSURFACE)static_cast<IDirectDrawSurface3*>(g_primary);
+    return DD_OK;
+}
+
+HRESULT DDraw::SetCooperativeLevel(HWND h, DWORD flags)
+{
+    LogF("SetCooperativeLevel(%p, %08lX)", h, flags);
+    coopHwnd = h;
+    coopFlags = flags;
+    exclusive = (flags & DDSCL_EXCLUSIVE) != 0;
+    return DD_OK;
+}
+
+HRESULT DDraw::SetDisplayMode(DWORD w, DWORD h, DWORD bpp)
+{
+    LogF("SetDisplayMode(%lu, %lu, %lu)", w, h, bpp);
+    if (bpp != 8) return DDERR_INVALIDMODE;
+    modeW = w; modeH = h;
+    if (exclusive && g_cfg.fullscreenMode == 1) {
+        DEVMODEA dm = {};
+        dm.dmSize = sizeof(dm);
+        dm.dmPelsWidth = w; dm.dmPelsHeight = h; dm.dmBitsPerPel = 32;
+        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+        if (ChangeDisplaySettingsA(&dm, CDS_FULLSCREEN) == DISP_CHANGE_SUCCESSFUL) realModeChanged = true;
+    }
+    if (exclusive && coopHwnd) {
+        // Cover the monitor the window is on; the emulated mode is scaled onto it.
+        HMONITOR mon = MonitorFromWindow(coopHwnd, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi = { sizeof(mi) };
+        GetMonitorInfoA(mon, &mi);
+        SetWindowPos(coopHwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_NOACTIVATE | SWP_NOZORDER);
+    }
+    return DD_OK;
+}
+
+HRESULT DDraw::RestoreDisplayMode()
+{
+    if (realModeChanged) {
+        ChangeDisplaySettingsA(nullptr, 0);
+        realModeChanged = false;
+    }
+    modeW = modeH = 0;
+    return DD_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Exports
+// ---------------------------------------------------------------------------
+static bool g_codecsInstalled = false;
+
+extern "C" HRESULT WINAPI DirectDrawCreate(GUID* guid, LPDIRECTDRAW* out, IUnknown* outer)
+{
+    LogF("DirectDrawCreate(guid=%p)", guid);
+    if (!out) return DDERR_INVALIDPARAMS;
+    if (outer) return CLASS_E_NOAGGREGATION;
+    AutoLock l;
+    DDraw* dd = new DDraw();
+    if (!g_dd) g_dd = dd;
+    *out = dd;
+    return DD_OK;
+}
+
+extern "C" HRESULT WINAPI DirectDrawCreateEx(GUID*, LPVOID* out, REFIID, IUnknown*)
+{
+    LogF("DirectDrawCreateEx: not supported");
+    if (out) *out = nullptr;
+    return DDERR_UNSUPPORTED;
+}
+
+extern "C" HRESULT WINAPI DirectDrawCreateClipper(DWORD, LPDIRECTDRAWCLIPPER* out, IUnknown*)
+{
+    if (!out) return DDERR_INVALIDPARAMS;
+    *out = new Clipper();
+    return DD_OK;
+}
+
+extern "C" HRESULT WINAPI DirectDrawEnumerateA(LPDDENUMCALLBACKA cb, LPVOID ctx)
+{
+    if (cb) cb(nullptr, (LPSTR)"Primary Display Driver", (LPSTR)"display", ctx);
+    return DD_OK;
+}
+
+extern "C" HRESULT WINAPI DirectDrawEnumerateW(LPDDENUMCALLBACKW cb, LPVOID ctx)
+{
+    if (cb) cb(nullptr, (LPWSTR)L"Primary Display Driver", (LPWSTR)L"display", ctx);
+    return DD_OK;
+}
+
+BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
+{
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(inst);
+        InitializeCriticalSection(&g_lock);
+        LoadConfig();
+        LogF("SWAT 2 ddraw compatibility layer loaded");
+        if (g_cfg.singleCpu) {
+            DWORD_PTR procMask, sysMask;
+            if (GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) && procMask) {
+                DWORD_PTR one = procMask & (~procMask + 1); // lowest set bit
+                SetProcessAffinityMask(GetCurrentProcess(), one);
+            }
+        }
+        if (!g_codecsInstalled) {
+            g_codecsInstalled = true;
+            InstallLocalCodecs();
+        }
+    }
+    return TRUE;
+}
