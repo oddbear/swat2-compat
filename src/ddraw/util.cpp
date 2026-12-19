@@ -6,7 +6,7 @@
 #include <mmreg.h>
 #include <msacm.h>
 
-Config g_cfg = { false, true, false, true, 0 };
+Config g_cfg = { false, true, false, true, 0, 100 };
 char   g_gameDir[MAX_PATH] = "";
 
 static CRITICAL_SECTION g_logLock;
@@ -33,6 +33,7 @@ void LoadConfig()
     g_cfg.singleCpu        = IniBool(ini, "single_cpu", g_cfg.singleCpu);
     g_cfg.fakeStaticColors = IniBool(ini, "static_colors", g_cfg.fakeStaticColors);
     g_cfg.fullscreenMode   = GetPrivateProfileIntA("ddraw", "fullscreen_mode", g_cfg.fullscreenMode, ini);
+    g_cfg.refreshMs        = GetPrivateProfileIntA("ddraw", "refresh_ms", g_cfg.refreshMs, ini);
 
     InitializeCriticalSection(&g_logLock);
     if (g_cfg.log) {

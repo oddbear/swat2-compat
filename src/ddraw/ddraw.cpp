@@ -28,6 +28,7 @@ struct AutoLock { AutoLock() { EnterCriticalSection(&g_lock); } ~AutoLock() { Le
 
 static DDraw*   g_dd       = nullptr;  // the (single) DirectDraw object
 static Surface* g_primary  = nullptr;  // the current primary surface
+static void StartRefresh();
 
 static LONG g_diag = 0, g_diagBlt = 0; // limit noisy diagnostics
 #define DIAG(...) do { if (g_diag < 3000) { g_diag++; LogF(__VA_ARGS__); } } while (0)
@@ -874,6 +875,7 @@ HRESULT DDraw::CreateSurface(LPDDSURFACEDESC desc, LPDIRECTDRAWSURFACE* out, IUn
     if (desc->dwFlags & DDSD_CKDESTBLT) { s->hasDestKey = true; s->destKey = desc->ddckCKDestBlt; }
 
     if (s->isPrimary) {
+        StartRefresh();
         // Other components (e.g. DirectShow's movie renderer) also create
         // primaries. The game's primary is the one that owns the palette, so
         // only take over when there is none yet; SetPalette claims it too.
@@ -995,6 +997,34 @@ HRESULT DDraw::RestoreDisplayMode()
     }
     modeW = modeH = 0;
     return DD_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Screen refresh
+//
+// The game draws the whole map once and afterwards only blits the tiles that
+// change, relying on the screen to keep what was drawn. On a composited
+// desktop Windows repaints parts of the game window (its frame lacks
+// WS_CLIPCHILDREN, so its background paint covers the map view) without the
+// game knowing, which left black holes in the map. Since the primary surface
+// holds exactly what the screen should show, re-present it periodically.
+// ---------------------------------------------------------------------------
+static HANDLE g_refreshThread = nullptr;
+
+static DWORD WINAPI RefreshThread(LPVOID)
+{
+    for (;;) {
+        Sleep(g_cfg.refreshMs);
+        AutoLock l;
+        if (g_primary && !g_primary->locked && !g_primary->dcOut) g_primary->PresentAll();
+    }
+}
+
+static void StartRefresh()
+{
+    if (g_refreshThread || g_cfg.refreshMs <= 0) return;
+    g_refreshThread = CreateThread(nullptr, 0, RefreshThread, nullptr, 0, nullptr);
+    LogF("screen refresh every %d ms", g_cfg.refreshMs);
 }
 
 // ---------------------------------------------------------------------------

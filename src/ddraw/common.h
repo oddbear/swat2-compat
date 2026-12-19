@@ -15,6 +15,7 @@ struct Config {
     bool singleCpu;        // pin the process to one CPU core
     bool fakeStaticColors; // force Windows' 20 static colours in windowed mode
     int  fullscreenMode;   // 0 = stretch to window, 1 = change real display mode (32bpp)
+    int  refreshMs;        // re-present the whole primary every N ms (0 = off)
 };
 
 extern Config g_cfg;
