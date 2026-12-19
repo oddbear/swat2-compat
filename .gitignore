@@ -1,0 +1,23 @@
+# Large, unmodified game assets (kept out of the repo)
+/Art/
+/Audio/
+/Movies/
+/Maps/
+/Mission/
+/MapConstructor/
+/USERMAP/
+
+# User data / Steam-managed files
+/save/
+/steam_appid.txt
+installscript.vdf
+
+# Build output
+/src/**/build/
+/src/**/out/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.log
