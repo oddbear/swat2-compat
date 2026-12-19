@@ -6,7 +6,7 @@
 #include <mmreg.h>
 #include <msacm.h>
 
-Config g_cfg = { false, true, false, true, 0, 0, false, true };
+Config g_cfg = { false, true, false, true, 0, 0, false, true, 1, true };
 char   g_gameDir[MAX_PATH] = "";
 
 static CRITICAL_SECTION g_logLock;
@@ -36,6 +36,8 @@ void LoadConfig()
     g_cfg.refreshMs        = GetPrivateProfileIntA("ddraw", "refresh_ms", g_cfg.refreshMs, ini);
     g_cfg.perf             = GetPrivateProfileIntA("ddraw", "perf", g_cfg.perf, ini) != 0;
     g_cfg.batch            = GetPrivateProfileIntA("ddraw", "batch_updates", g_cfg.batch, ini) != 0;
+    g_cfg.timerRes         = GetPrivateProfileIntA("ddraw", "timer_resolution", g_cfg.timerRes, ini);
+    g_cfg.exactTimers      = GetPrivateProfileIntA("ddraw", "exact_timers", g_cfg.exactTimers, ini) != 0;
 
     InitializeCriticalSection(&g_logLock);
     if (g_cfg.log) {

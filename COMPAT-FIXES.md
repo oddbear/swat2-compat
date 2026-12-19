@@ -54,6 +54,11 @@ These changes make the Steam release of *Police Quest: SWAT 2* (1998) run on a
   `batch_updates=1` (default) they are collected as changed 32x32 cells and sent
   to the game window once per display refresh from a helper thread, merged into
   a few rectangles. The game's own thread then only draws into memory.
+* **Game speed.** The game paces itself with 50-80 ms window timers. Windows
+  10/11 deliver them in ~15.6 ms steps (50 ms becomes 62.5 ms), so the game ran
+  at about 80% speed; `timeBeginPeriod` no longer helps with window timers. With
+  `exact_timers=1` (default) timers of 20 ms or more are delivered on time by a
+  high-resolution timer thread, at most one pending tick per timer.
 * Re-created palettes with unchanged colours no longer force a full redraw.
 * `perf=1` (with `log=1`) writes a timing line per second to `ddraw.log`.
 

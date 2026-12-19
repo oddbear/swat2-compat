@@ -13,6 +13,7 @@
 #include "common.h"
 #include <new>
 #include <utility>
+#include <mmsystem.h>
 #include <vector>
 #include <algorithm>
 
@@ -456,6 +457,19 @@ static inline double NowMs()
 struct PerfStats { LONG blts, primBlts, presents; double bltMs, presentMs; long long presentPx; double start; };
 static PerfStats g_perf = {};
 static thread_local int g_inBlt = 0; // Present inside Blt: count its time once
+// Game timers (perf=1): SetTimer requests and WM_TIMER deliveries per second.
+struct TimerStat { UINT_PTR id; UINT ms; LONG count; };
+static TimerStat g_timers[24];
+static void NoteTimerSet(UINT_PTR id, UINT ms)
+{
+    for (auto& t : g_timers) if (t.ms && t.id == id) { t.ms = ms; return; }
+    for (auto& t : g_timers) if (!t.ms) { t.id = id; t.ms = ms ? ms : 1; LogF("game timer %Ix every %u ms", id, ms); return; }
+}
+static void NoteTimerFired(UINT_PTR id)
+{
+    for (auto& t : g_timers) if (t.ms && t.id == id) { InterlockedIncrement(&t.count); return; }
+}
+
 static void PerfTick()
 {
     double t = NowMs();
@@ -464,6 +478,14 @@ static void PerfTick()
     LogF("perf: %ld blts (%ld to screen) %.1f ms | %ld screen updates %.1f ms, %lld kpixels | %.0f%% of the second in ddraw",
          g_perf.blts, g_perf.primBlts, g_perf.bltMs, g_perf.presents, g_perf.presentMs, g_perf.presentPx / 1000,
          (g_perf.bltMs + g_perf.presentMs) * 100.0 / (t - g_perf.start));
+    char buf[512]; int n = 0;
+    for (auto& tm : g_timers) {
+        if (!tm.ms) continue;
+        LONG c = InterlockedExchange(&tm.count, 0);
+        int avg = c ? (int)((t - g_perf.start) / c + 0.5) : 0;
+        if (n < 440) n += wsprintfA(buf + n, " %Ix:%ums->%ld/s(%dms)", tm.id, tm.ms, c, avg);
+    }
+    if (n) LogF("perf: timers (id:requested->delivered/s(avg ms)):%s", buf);
     g_perf = {};
     g_perf.start = t;
 }
@@ -1656,6 +1678,116 @@ static BOOL WINAPI Hook_RedrawWindow(HWND w, const RECT* r, HRGN g, UINT f)
     return Real_RedrawWindow(w, r, g, f);
 }
 
+// ---------------------------------------------------------------------------
+// Exact game timers (exact_timers=1, the default)
+//
+// The game paces itself with window timers (SetTimer, 50-80 ms). Windows
+// 10/11 deliver those in ~15.6 ms steps (50 ms -> 62.5 ms), so the game runs
+// at about 80% speed, and timeBeginPeriod no longer changes that. Timers of
+// 20 ms or more set on a window without a callback are taken over: a
+// high-resolution timer thread posts WM_TIMER on time, with at most one
+// pending message per timer (like Windows, so a busy game is never flooded).
+// ---------------------------------------------------------------------------
+typedef UINT_PTR (WINAPI* SetTimerFn)(HWND, UINT_PTR, UINT, TIMERPROC);
+typedef BOOL (WINAPI* KillTimerFn)(HWND, UINT_PTR);
+typedef LRESULT (WINAPI* DispatchMessageAFn)(const MSG*);
+static SetTimerFn Real_SetTimer; static KillTimerFn Real_KillTimer; static DispatchMessageAFn Real_DispatchMessageA;
+
+struct GameTimer { HWND hwnd; UINT_PTR id; UINT ms; double next; double postedAt; bool pending; bool used; };
+static GameTimer g_gameTimers[32];
+static CRITICAL_SECTION g_timerLock;
+static HANDLE g_timerWake = nullptr, g_timerThread = nullptr;
+
+static DWORD WINAPI GameTimerThread(LPVOID)
+{
+    // A high-resolution waitable timer (Windows 10 1803+) is precise to well
+    // under a millisecond; older systems fall back to a normal one.
+    HANDLE wt = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION*/, TIMER_ALL_ACCESS);
+    if (!wt) wt = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    for (;;) {
+        double t = NowMs(), due = t + 1000;
+        EnterCriticalSection(&g_timerLock);
+        for (auto& g : g_gameTimers) {
+            if (!g.used) continue;
+            if (g.next <= t) {
+                if (!g.pending || t - g.postedAt > 4.0 * g.ms) {
+                    if (PostMessageA(g.hwnd, WM_TIMER, g.id, 0)) { g.pending = true; g.postedAt = t; }
+                    else if (!IsWindow(g.hwnd)) { g.used = false; continue; }
+                }
+                g.next += g.ms;
+                if (g.next <= t) g.next = t + g.ms; // fell behind: do not try to catch up
+            }
+            if (g.next < due) due = g.next;
+        }
+        LeaveCriticalSection(&g_timerLock);
+        LARGE_INTEGER rel; rel.QuadPart = -(LONGLONG)((due - NowMs()) * 10000.0);
+        if (rel.QuadPart > -1000) rel.QuadPart = -1000; // at least 0.1 ms
+        HANDLE hs[2] = { wt, g_timerWake };
+        if (wt && SetWaitableTimer(wt, &rel, 0, nullptr, nullptr, FALSE)) WaitForMultipleObjects(2, hs, FALSE, INFINITE);
+        else WaitForSingleObject(g_timerWake, (DWORD)(-rel.QuadPart / 10000) + 1);
+    }
+}
+
+static UINT_PTR WINAPI Hook_SetTimer(HWND h, UINT_PTR id, UINT ms, TIMERPROC fn)
+{
+    if (g_cfg.exactTimers && h && !fn && ms >= 20 && IsWindow(h)) {
+        EnterCriticalSection(&g_timerLock);
+        GameTimer* slot = nullptr;
+        for (auto& g : g_gameTimers) if (g.used && g.hwnd == h && g.id == id) slot = &g;
+        if (!slot) for (auto& g : g_gameTimers) if (!g.used) { slot = &g; break; }
+        if (slot) {
+            *slot = GameTimer{ h, id, ms, NowMs() + ms, 0, false, true };
+            if (!g_timerThread) g_timerThread = CreateThread(nullptr, 0, GameTimerThread, nullptr, 0, nullptr);
+        }
+        LeaveCriticalSection(&g_timerLock);
+        if (slot) {
+            Real_KillTimer(h, id); // in case Windows had one with this id
+            SetEvent(g_timerWake);
+            NoteTimerSet(id, ms);
+            return id ? id : 1;
+        }
+    }
+    UINT_PTR r = Real_SetTimer(h, id, ms, fn);
+    NoteTimerSet(h ? id : r, ms);
+    return r;
+}
+static BOOL WINAPI Hook_KillTimer(HWND h, UINT_PTR id)
+{
+    bool found = false;
+    EnterCriticalSection(&g_timerLock);
+    for (auto& g : g_gameTimers) if (g.used && g.hwnd == h && g.id == id) { g.used = false; found = true; }
+    LeaveCriticalSection(&g_timerLock);
+    return found ? TRUE : Real_KillTimer(h, id);
+}
+static LRESULT WINAPI Hook_DispatchMessageA(const MSG* m)
+{
+    if (m && m->message == WM_TIMER) {
+        NoteTimerFired(m->wParam);
+        EnterCriticalSection(&g_timerLock);
+        for (auto& g : g_gameTimers) if (g.used && g.hwnd == m->hwnd && g.id == m->wParam) g.pending = false;
+        LeaveCriticalSection(&g_timerLock);
+    }
+    return Real_DispatchMessageA(m);
+}
+static void InstallTimerHooks()
+{
+    HMODULE usr = GetModuleHandleA("user32.dll");
+    if (!usr || Real_SetTimer) return;
+    InitializeCriticalSection(&g_timerLock);
+    g_timerWake = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    Real_SetTimer = (SetTimerFn)GetProcAddress(usr, "SetTimer");
+    Real_KillTimer = (KillTimerFn)GetProcAddress(usr, "KillTimer");
+    Real_DispatchMessageA = (DispatchMessageAFn)GetProcAddress(usr, "DispatchMessageA");
+    const void* reals[] = { (void*)Real_SetTimer, (void*)Real_KillTimer, (void*)Real_DispatchMessageA };
+    const void* hooks[] = { (void*)Hook_SetTimer, (void*)Hook_KillTimer, (void*)Hook_DispatchMessageA };
+    const char* mods[] = { nullptr, "TileEngine.dll", "MFC42.DLL" };
+    for (const char* m : mods) {
+        HMODULE h = GetModuleHandleA(m);
+        if (h) PatchModuleImportsFrom(h, "user32.dll", reals, hooks, 3);
+    }
+    LogF("timer hooks installed (exact timers %s)", g_cfg.exactTimers ? "on" : "off");
+}
+
 static void InstallGdiTrace()
 {
     HMODULE gdi = GetModuleHandleA("gdi32.dll"), usr = GetModuleHandleA("user32.dll");
@@ -1685,6 +1817,7 @@ static void InstallGdiTrace()
 static void InstallPaletteHooks()
 {
     if (g_cfg.log) InstallGdiTrace();
+    if (g_cfg.perf || g_cfg.exactTimers) InstallTimerHooks();
     HMODULE gdi = GetModuleHandleA("gdi32.dll");
     if (!gdi) return;
     if (!Real_RealizePalette) {
@@ -1755,6 +1888,13 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
         InitializeCriticalSection(&g_lock);
         LoadConfig();
         LogF("SWAT 2 ddraw compatibility layer loaded");
+        // Windows 10/11 round timers and Sleep up to ~15.6 ms steps unless a
+        // program asks for finer timing; the game paces itself with 50-80 ms
+        // timers that then fire late (e.g. 50 -> 62.5 ms, 80% speed).
+        if (g_cfg.timerRes > 0) {
+            MMRESULT tr = timeBeginPeriod((UINT)g_cfg.timerRes);
+            LogF("timer resolution %d ms: %s", g_cfg.timerRes, tr == TIMERR_NOERROR ? "ok" : "refused");
+        }
         if (g_cfg.singleCpu) {
             DWORD_PTR procMask, sysMask;
             if (GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) && procMask) {

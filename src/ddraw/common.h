@@ -18,6 +18,8 @@ struct Config {
     int  refreshMs;        // re-present the whole primary every N ms (0 = off)
     bool perf;             // log drawing timings once per second
     bool batch;            // collect screen updates and send them once per display refresh
+    int  timerRes;         // request this Windows timer resolution in ms (0 = leave as is)
+    bool exactTimers;      // deliver the game's window timers (>= 20 ms) on time
 };
 
 extern Config g_cfg;
