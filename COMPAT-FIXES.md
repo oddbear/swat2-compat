@@ -27,6 +27,32 @@ These changes make the Steam release of *Police Quest: SWAT 2* (1998) run on a
 | `TileEngine.dll`: two `je`→`jmp` patches. One skips the "requires an 8 bit display mode" check, the other skips the "performs best in 640x480" box that pops up on every start. | `tools/patch_binaries.py` |
 | Settings for the layer (logging, codecs, static colours, single-CPU, fullscreen behaviour). | `ddraw.ini` |
 
+### Rendering problems found and fixed in the layer
+
+* **Colours.** The game never gives DirectDraw a palette; it builds GDI
+  palettes (`CreatePalette`/`RealizePalette`). The layer hooks those calls in
+  the game's modules and uses the game's palette for its 8-bit surfaces.
+* **Movie surfaces.** DirectShow (intro movies) creates its own primary
+  surfaces. The layer tracks the primary the game attaches its clipper to.
+* **Strips and holes in the map.** Small screen updates were copied to the
+  window from the wrong rows (`StretchDIBits` counts the source Y from the
+  bottom when a top-down bitmap is only partly copied). Each update is now sent
+  as an exactly sized bitmap.
+* **Missing vehicles and walls.** The game sets colour keys with low=0 and an
+  uninitialised high value (254) without `DDCKEY_COLORSPACE`. Real DirectDraw
+  ignores the high value then; the layer used it as a range, so almost every
+  colour was transparent. It now follows DirectDraw's rule.
+* **Repaints and window moves.** After Windows repaints the game window, or the
+  window moves, the map view is restored from the emulated screen, only inside
+  the game window. Nothing is ever drawn onto the desktop.
+
+### Diagnostics
+
+With `log=1`, `ddraw.log` records surfaces, palettes, colour keys and GDI
+drawing on the game windows. Pressing Ctrl+F11, or creating an empty file
+`ddraw_dump.req` in the game folder, writes every surface as a BMP into
+`ddraw_dump\`.
+
 Full decompilation and recompilation of `SWAT.exe` (4 MB of 1998 MFC code) is
 not practical. Instead, the replaced pieces are built from source here, and
 the binary changes are small, documented and verified byte patches.
