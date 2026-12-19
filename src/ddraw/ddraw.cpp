@@ -440,8 +440,76 @@ static void SyncWindowOrigin()
     LogF("window moved by (%d,%d): shifted saved screen contents", dx, dy);
 }
 
+// ---------------------------------------------------------------------------
+// Performance counters (perf=1 in ddraw.ini): one log line per second.
+// ---------------------------------------------------------------------------
+static double g_qpcMs = 0;
+static inline double NowMs()
+{
+    LARGE_INTEGER c;
+    if (g_qpcMs == 0) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_qpcMs = 1000.0 / f.QuadPart; }
+    QueryPerformanceCounter(&c);
+    return c.QuadPart * g_qpcMs;
+}
+struct PerfStats { LONG blts, primBlts, presents; double bltMs, presentMs; long long presentPx; double start; };
+static PerfStats g_perf = {};
+static thread_local int g_inBlt = 0; // Present inside Blt: count its time once
+static void PerfTick()
+{
+    double t = NowMs();
+    if (g_perf.start == 0) { g_perf.start = t; return; }
+    if (t - g_perf.start < 1000) return;
+    LogF("perf: %ld blts (%ld to screen) %.1f ms | %ld screen updates %.1f ms, %lld kpixels | %.0f%% of the second in ddraw",
+         g_perf.blts, g_perf.primBlts, g_perf.bltMs, g_perf.presents, g_perf.presentMs, g_perf.presentPx / 1000,
+         (g_perf.bltMs + g_perf.presentMs) * 100.0 / (t - g_perf.start));
+    g_perf = {};
+    g_perf.start = t;
+}
+
+// ---------------------------------------------------------------------------
+// Front buffer: the 8-bit screen converted to 32-bit pixels with a lookup
+// table, so updates reach the window as a plain 32-bit BitBlt (the fastest
+// GDI path) instead of a palette conversion inside StretchDIBits.
+// ---------------------------------------------------------------------------
+static HBITMAP g_frontBmp = nullptr;
+static HDC     g_frontDC = nullptr;
+static DWORD*  g_frontBits = nullptr;
+static int     g_frontW = 0, g_frontH = 0;
+static DWORD   g_lut[256];
+static DWORD   g_lutKey = 0xFFFFFFFF;
+
+static bool EnsureFront(int w, int h)
+{
+    if (g_frontBmp && g_frontW >= w && g_frontH >= h) return true;
+    if (g_frontDC) { DeleteDC(g_frontDC); g_frontDC = nullptr; }
+    if (g_frontBmp) { DeleteObject(g_frontBmp); g_frontBmp = nullptr; }
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    void* p = nullptr;
+    g_frontBmp = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &p, nullptr, 0);
+    if (!g_frontBmp) return false;
+    g_frontDC = CreateCompatibleDC(nullptr);
+    SelectObject(g_frontDC, g_frontBmp);
+    g_frontBits = (DWORD*)p; g_frontW = w; g_frontH = h;
+    return true;
+}
+
+static void UpdateLut()
+{
+    DWORD key = PaletteVersion() ^ (g_cfg.fakeStaticColors ? 0x40000000u : 0) ^ (g_dd && g_dd->exclusive ? 0x80000000u : 0);
+    if (key == g_lutKey) return;
+    RGBQUAD t[256];
+    BuildColorTable(t);
+    for (int i = 0; i < 256; i++) g_lut[i] = ((DWORD)t[i].rgbRed << 16) | ((DWORD)t[i].rgbGreen << 8) | t[i].rgbBlue;
+    g_lutKey = key;
+}
+
 void Surface::Present(const RECT* r)
 {
+    double perfStart = g_cfg.perf ? NowMs() : 0;
+    struct PerfScope { double s; ~PerfScope() { if (s) { double d = NowMs() - s; g_perf.presents++; g_perf.presentMs += d; if (g_inBlt) g_perf.bltMs -= d; } } } perfScope{ perfStart };
     if (!isPrimary) return;
     SyncWindowOrigin();
     RECT area = r ? *r : RECT{ 0, 0, width, height };
@@ -481,6 +549,20 @@ void Surface::Present(const RECT* r)
     POINT dst = { area.left, area.top };
     if (hwnd) ScreenToClient(hwnd, &dst);
     int w = area.right - area.left, h = area.bottom - area.top;
+    if (g_cfg.perf) g_perf.presentPx += (long long)w * h;
+    if (EnsureFront(width, height)) {
+        UpdateLut();
+        GdiFlush();
+        for (int y = area.top; y < area.bottom; y++) {
+            const BYTE* srow = bits + (size_t)y * pitch + area.left;
+            DWORD* drow = g_frontBits + (size_t)y * g_frontW + area.left;
+            for (int x = 0; x < w; x++) drow[x] = g_lut[srow[x]];
+        }
+        BitBlt(dc, dst.x, dst.y, w, h, g_frontDC, area.left, area.top, SRCCOPY);
+        ::ReleaseDC(hwnd, dc);
+        return;
+    }
+    // Fallback (no memory for the front buffer).
     // Describe only the rows being sent: a bitmap that starts at row
     // area.top and is exactly h rows tall. With a top-down DIB and a source
     // rectangle that does not span the whole height, GDI may count the
@@ -805,6 +887,10 @@ static void BlitGeneric(Surface* d, const RECT& dst, const RECT& clip, Surface* 
 HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRect, DWORD flags, LPDDBLTFX fx)
 {
     AutoLock l;
+    double perfStart = 0;
+    if (g_cfg.perf) { PerfTick(); perfStart = NowMs(); g_perf.blts++; if (isPrimary) g_perf.primBlts++; }
+    if (perfStart) g_inBlt++;
+    struct PerfScope { double s; ~PerfScope() { if (s) { g_perf.bltMs += NowMs() - s; g_inBlt--; } } } perfScope{ perfStart };
     if (isPrimary && clipper && g_primary != this) { LogF("Primary %p: game draws here, tracking it as the game screen", this); g_primary = this; }
     if (isPrimary) SyncWindowOrigin();
     RECT full = { 0, 0, width, height };
@@ -1310,7 +1396,10 @@ static void CaptureGdiPalette(HPALETTE hp)
     UINT n = GetPaletteEntries(hp, 0, 256, tmp);
     if (n < 16) return; // ignore tiny/stock palettes
     AutoLock l;
-    bool changed = !g_haveGdiPal || hp != g_gdiPalHandle || memcmp(tmp, g_gdiPal, n * sizeof(PALETTEENTRY)) != 0;
+    // The game creates many palettes with identical colours; only a change
+    // of colours needs a new colour table and a redraw.
+    bool changed = !g_haveGdiPal || memcmp(tmp, g_gdiPal, n * sizeof(PALETTEENTRY)) != 0;
+    g_gdiPalHandle = hp;
     if (!changed) return;
     memcpy(g_gdiPal, tmp, sizeof(tmp));
     g_haveGdiPal = true;
@@ -1484,7 +1573,7 @@ static void InstallGdiTrace()
 
 static void InstallPaletteHooks()
 {
-    InstallGdiTrace();
+    if (g_cfg.log) InstallGdiTrace();
     HMODULE gdi = GetModuleHandleA("gdi32.dll");
     if (!gdi) return;
     if (!Real_RealizePalette) {

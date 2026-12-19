@@ -16,6 +16,7 @@ struct Config {
     bool fakeStaticColors; // force Windows' 20 static colours in windowed mode
     int  fullscreenMode;   // 0 = stretch to window, 1 = change real display mode (32bpp)
     int  refreshMs;        // re-present the whole primary every N ms (0 = off)
+    bool perf;             // log drawing timings once per second
 };
 
 extern Config g_cfg;
