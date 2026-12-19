@@ -238,6 +238,7 @@ public:
     Surface* backBuffer = nullptr;   // attached back buffer (flipping chains)
     bool     isPrimary = false;
     RECT     lockRect = {};
+    RECT     drawn = {};     // primary: area the game has drawn (screen coords)
     bool     locked = false;
 
     bool Create(int w, int h);
@@ -435,6 +436,7 @@ static void SyncWindowOrigin()
     for (int y = 0; y < hgt; y++)
         memcpy(p->bits + (size_t)(clipped.top + y) * p->pitch + clipped.left, tmp + (size_t)y * w, w);
     delete[] tmp;
+    OffsetRect(&p->drawn, dx, dy);
     LogF("window moved by (%d,%d): shifted saved screen contents", dx, dy);
 }
 
@@ -489,7 +491,17 @@ void Surface::Present(const RECT* r)
     ::ReleaseDC(hwnd, dc);
 }
 
-void Surface::PresentAll() { Present(nullptr); }
+// Redraw everything the game has drawn - but not other parts of the window
+// (e.g. under the dialog bar), where the emulated screen holds nothing
+// meaningful and would paint over the game's own controls.
+void Surface::PresentAll()
+{
+    if (!isPrimary) return;
+    if (g_dd && g_dd->exclusive) { Present(nullptr); return; }
+    if (IsRectEmpty(&drawn)) return;
+    RECT r = drawn;
+    Present(&r);
+}
 
 // ---------------------------------------------------------------------------
 // Palette implementation
@@ -675,7 +687,7 @@ HRESULT Surface::Lock(LPRECT r, LPDDSURFACEDESC d, DWORD, HANDLE)
 HRESULT Surface::Unlock(LPVOID)
 {
     AutoLock l;
-    if (locked && isPrimary) Present(&lockRect);
+    if (locked && isPrimary) { UnionRect(&drawn, &drawn, &lockRect); Present(&lockRect); }
     locked = false;
     return DD_OK;
 }
@@ -811,7 +823,7 @@ HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRe
         BYTE c = (BYTE)fx->dwFillColor;
         for (int y = clip.top; y < clip.bottom; y++)
             memset(bits + (size_t)y * pitch + clip.left, c, clip.right - clip.left);
-        if (isPrimary) Present(&clip);
+        if (isPrimary) { UnionRect(&drawn, &drawn, &clip); Present(&clip); }
         return DD_OK;
     }
 
@@ -822,7 +834,7 @@ HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRe
             BYTE c = (fx && fx->dwROP == WHITENESS) ? 255 : 0;
             for (int y = clip.top; y < clip.bottom; y++)
                 memset(bits + (size_t)y * pitch + clip.left, c, clip.right - clip.left);
-            if (isPrimary) Present(&clip);
+            if (isPrimary) { UnionRect(&drawn, &drawn, &clip); Present(&clip); }
             return DD_OK;
         }
         LogF("Blt: no source, flags=%08lX", flags);
@@ -878,7 +890,13 @@ HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRe
                             dst.left, dst.top, dst.right, dst.bottom, sr.left, sr.top, sr.right, sr.bottom, src, src->width, src->height, flags);
     }
     BlitGeneric(this, dst, clip, src, sr, useKey, lo, hi, mx, my);
-    if (isPrimary) Present(&clip);
+    if (isPrimary) {
+        // A full map-view copy defines the map area anew (drops areas from an
+        // older window layout); smaller updates extend it.
+        if ((dst.right - dst.left) * (dst.bottom - dst.top) > 200000) drawn = clip;
+        else UnionRect(&drawn, &drawn, &clip);
+        Present(&clip);
+    }
     return DD_OK;
 }
 
