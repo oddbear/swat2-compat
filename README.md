@@ -15,6 +15,8 @@ It consists of:
   `TileEngine.dll` that skip its "8-bit display required" check and the
   "performs best in 640x480" message box. The script only changes files whose
   bytes match exactly and can undo its changes with `--revert`.
+* **`tools/missions.ps1`** – shows or changes which missions the game lists as
+  playable, to start any level for testing (see below).
 * **`ddraw.ini`** – settings (logging, codecs, colours, fullscreen).
 
 **No game files are included.** You need your own copy of the game (tested
@@ -37,6 +39,23 @@ the owners of *Police Quest* or *SWAT 2*.
 
 To uninstall, delete `ddraw.dll` and `ddraw.ini` and run
 `python tools\patch_binaries.py "<game folder>" --revert`.
+
+## Play any mission (for testing)
+
+The game lists every mission you have finished in its mission list; it keeps
+that record in `swat.ini`. `tools\missions.ps1` changes the record, so you can
+start any level. Close the game first, then in PowerShell, in the game folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\missions.ps1              # show
+powershell -ExecutionPolicy Bypass -File tools\missions.ps1 -UnlockAll   # all 30 missions
+powershell -ExecutionPolicy Bypass -File tools\missions.ps1 -Unlock S5,T1-T3
+powershell -ExecutionPolicy Bypass -File tools\missions.ps1 -Restore     # undo
+```
+
+`S1`–`S15` are the SWAT campaign, `T1`–`T15` the terrorist campaign. The
+first change saves `swat.ini.missions-backup`; `-Restore` puts the mission
+record back and leaves your other settings alone. Saved games are not touched.
 
 ## Build
 
