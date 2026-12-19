@@ -13,6 +13,8 @@
 #include "common.h"
 #include <new>
 #include <utility>
+#include <vector>
+#include <algorithm>
 
 // ---------------------------------------------------------------------------
 // Forward declarations
@@ -33,6 +35,7 @@ static void SyncWindowOrigin();
 static void WatchWindow(HWND h);
 static void CheckDumpKey();
 static DWORD WINAPI DumpKeyThread(LPVOID);
+static std::vector<Surface*> g_allSurfaces; // diagnostic dump
 static Surface* g_largest = nullptr; // largest offscreen surface (diagnostic dump)
 
 static LONG g_diag = 0, g_diagBlt = 0; // limit noisy diagnostics
@@ -528,6 +531,7 @@ Surface::~Surface()
     if (backBuffer) backBuffer->Release();
     if (g_primary == this) g_primary = nullptr;
     if (g_largest == this) g_largest = nullptr;
+    g_allSurfaces.erase(std::remove(g_allSurfaces.begin(), g_allSurfaces.end(), this), g_allSurfaces.end());
     magic = 0;
 }
 
@@ -808,6 +812,12 @@ HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRe
 
     RECT sfull = { 0, 0, src->width, src->height };
     RECT sr = srcRect ? *srcRect : sfull;
+    if (!isPrimary && (dst.left < 0 || dst.top < 0 || dst.right > width || dst.bottom > height ||
+                       sr.left < 0 || sr.top < 0 || sr.right > src->width || sr.bottom > src->height)) {
+        static LONG n = 0;
+        if (n++ < 40) LogF("Blt out of bounds: dst=(%ld,%ld)-(%ld,%ld) on %dx%d, src=(%ld,%ld)-(%ld,%ld) of %dx%d flags=%08lX",
+                           dst.left, dst.top, dst.right, dst.bottom, width, height, sr.left, sr.top, sr.right, sr.bottom, src->width, src->height, flags);
+    }
     if (sr.left < 0 || sr.top < 0 || sr.right > src->width || sr.bottom > src->height || sr.right <= sr.left || sr.bottom <= sr.top) {
         // Clamp the source and shrink the destination accordingly (unscaled case only).
         RECT c;
@@ -950,6 +960,7 @@ HRESULT DDraw::CreateSurface(LPDDSURFACEDESC desc, LPDIRECTDRAWSURFACE* out, IUn
     if (desc->dwFlags & DDSD_CKSRCBLT) { s->hasSrcKey = true; s->srcKey = desc->ddckCKSrcBlt; }
     if (desc->dwFlags & DDSD_CKDESTBLT) { s->hasDestKey = true; s->destKey = desc->ddckCKDestBlt; }
 
+    { AutoLock l; g_allSurfaces.push_back(s); }
     if (s->isPrimary) {
         StartRefresh();
         static bool dumpThread = false;
@@ -1158,9 +1169,39 @@ static void WriteBmp(const char* name, Surface* s, const RECT& r)
     LogF("dump: wrote %s (%dx%d)", name, w, h);
 }
 
+static void DumpAll()
+{
+    AutoLock l;
+    char dir[MAX_PATH];
+    lstrcpyA(dir, g_gameDir);
+    lstrcatA(dir, "ddraw_dump");
+    CreateDirectoryA(dir, nullptr);
+    RECT clip;
+    if (g_primary && g_primary->GetClipRect(&clip)) WriteBmp("ddraw_dump\\screen.bmp", g_primary, clip);
+    int i = 0;
+    for (Surface* s : g_allSurfaces) {
+        if (s->isPrimary || !s->bits) continue;
+        char name[64];
+        wsprintfA(name, "ddraw_dump\\surf%02d_%dx%d%s.bmp", i++, s->width, s->height, s == g_largest ? "_map" : "");
+        WriteBmp(name, s, RECT{ 0, 0, s->width, s->height });
+    }
+}
+
+// Ctrl+F11, or creating the file "ddraw_dump.req" in the game folder,
+// writes all surfaces to the ddraw_dump folder (diagnostics only).
 static DWORD WINAPI DumpKeyThread(LPVOID)
 {
-    for (;;) { Sleep(50); CheckDumpKey(); }
+    char req[MAX_PATH];
+    lstrcpyA(req, g_gameDir);
+    lstrcatA(req, "ddraw_dump.req");
+    for (int t = 0;; t++) {
+        Sleep(50);
+        CheckDumpKey();
+        if (t % 10 == 0 && GetFileAttributesA(req) != INVALID_FILE_ATTRIBUTES) {
+            DeleteFileA(req);
+            DumpAll();
+        }
+    }
 }
 
 static void CheckDumpKey()
@@ -1168,10 +1209,7 @@ static void CheckDumpKey()
     static bool wasDown = false;
     bool down = (GetAsyncKeyState(VK_F11) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000);
     if (down && !wasDown && g_primary) {
-        AutoLock l;
-        RECT clip;
-        if (g_primary->GetClipRect(&clip)) WriteBmp("ddraw_dump_screen.bmp", g_primary, clip);
-        if (g_largest) WriteBmp("ddraw_dump_surface.bmp", g_largest, RECT{ 0, 0, g_largest->width, g_largest->height });
+        DumpAll();
     }
     wasDown = down;
 }
