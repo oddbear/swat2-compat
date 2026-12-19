@@ -83,15 +83,51 @@ static HMODULE LoadBundled(const char* name)
     return nullptr;
 }
 
+// Adapter in front of the Indeo Video DriverProc.
+//
+// When a codec is installed as a function, Windows' ICOpen first sends
+// ICM_GETINFO with dwDriverId = 0 (no instance opened yet). ir50_32.dll treats
+// dwDriverId as a pointer to its instance data and crashes on the NULL. Give
+// such calls a private "query" instance instead.
+typedef LRESULT(WINAPI* DriverProcFn)(DWORD_PTR, HDRVR, UINT, LPARAM, LPARAM);
+static DriverProcFn     g_ir50Proc = nullptr;
+static DWORD_PTR        g_ir50Probe = 0;
+static CRITICAL_SECTION g_ir50Lock;
+
+static LRESULT WINAPI Ir50DriverProc(DWORD_PTR id, HDRVR hdrv, UINT msg, LPARAM p1, LPARAM p2)
+{
+    if (id == 0 && msg >= DRV_USER) {
+        EnterCriticalSection(&g_ir50Lock);
+        if (!g_ir50Probe) {
+            g_ir50Proc(0, hdrv, DRV_LOAD, 0, 0);
+            g_ir50Proc(0, hdrv, DRV_ENABLE, 0, 0);
+            ICOPEN open = {};
+            open.dwSize = sizeof(open);
+            open.fccType = ICTYPE_VIDEO;
+            open.fccHandler = mmioFOURCC('i', 'v', '5', '0');
+            open.dwVersion = ICVERSION;
+            open.dwFlags = ICMODE_QUERY;
+            g_ir50Probe = (DWORD_PTR)g_ir50Proc(0, hdrv, DRV_OPEN, 0, (LPARAM)&open);
+            LogF("codec: Indeo Video query instance %p", (void*)g_ir50Probe);
+        }
+        id = g_ir50Probe;
+        LeaveCriticalSection(&g_ir50Lock);
+        if (!id) return ICERR_UNSUPPORTED;
+    }
+    return g_ir50Proc(id, hdrv, msg, p1, p2);
+}
+
 void InstallLocalCodecs()
 {
     if (!g_cfg.loadCodecs) return;
+    InitializeCriticalSection(&g_ir50Lock);
 
     if (HMODULE ir50 = LoadBundled("ir50_32.dll")) {
-        FARPROC proc = GetProcAddress(ir50, "DriverProc");
-        if (proc) {
-            BOOL a = ICInstall(ICTYPE_VIDEO, mmioFOURCC('i', 'v', '5', '0'), (LPARAM)proc, nullptr, ICINSTALL_FUNCTION);
-            BOOL b = ICInstall(ICTYPE_VIDEO, mmioFOURCC('I', 'V', '5', '0'), (LPARAM)proc, nullptr, ICINSTALL_FUNCTION);
+        g_ir50Proc = (DriverProcFn)GetProcAddress(ir50, "DriverProc");
+        if (g_ir50Proc) {
+            LPARAM proc = (LPARAM)Ir50DriverProc;
+            BOOL a = ICInstall(ICTYPE_VIDEO, mmioFOURCC('i', 'v', '5', '0'), proc, nullptr, ICINSTALL_FUNCTION);
+            BOOL b = ICInstall(ICTYPE_VIDEO, mmioFOURCC('I', 'V', '5', '0'), proc, nullptr, ICINSTALL_FUNCTION);
             LogF("codec: Indeo Video 5 installed locally (%d,%d)", a, b);
         }
     } else {

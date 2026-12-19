@@ -613,7 +613,10 @@ HRESULT Surface::SetPalette(LPDIRECTDRAWPALETTE p)
     if (np) np->AddRef();
     if (palette) palette->Release();
     palette = np;
-    if (isPrimary) PresentAll();
+    if (isPrimary) {
+        if (np) g_primary = this;
+        PresentAll();
+    }
     return DD_OK;
 }
 
@@ -840,7 +843,10 @@ HRESULT DDraw::CreateSurface(LPDDSURFACEDESC desc, LPDIRECTDRAWSURFACE* out, IUn
     if (desc->dwFlags & DDSD_CKDESTBLT) { s->hasDestKey = true; s->destKey = desc->ddckCKDestBlt; }
 
     if (s->isPrimary) {
-        g_primary = s;
+        // Other components (e.g. DirectShow's movie renderer) also create
+        // primaries. The game's primary is the one that owns the palette, so
+        // only take over when there is none yet; SetPalette claims it too.
+        if (!g_primary || !g_primary->palette) g_primary = s;
         if ((desc->dwFlags & DDSD_BACKBUFFERCOUNT) && desc->dwBackBufferCount) {
             Surface* bb = new Surface();
             bb->caps = DDSCAPS_BACKBUFFER | DDSCAPS_VIDEOMEMORY;
