@@ -248,6 +248,8 @@ public:
     void PresentAll();
     bool GetClipRect(RECT* out);            // primary only: visible target area in surface coords
     void SyncDCPalette();
+    void Update(const RECT& r);             // primary: the game changed this area
+    void BlitToWindow(HDC dc, HWND hwnd, const RECT& area);
 
     STDMETHOD(QueryInterface)(REFIID riid, LPVOID* ppv) override;
     STDMETHOD_(ULONG, AddRef)() override { return InterlockedIncrement(&ref); }
@@ -546,9 +548,17 @@ void Surface::Present(const RECT* r)
     if (!hwnd || !IsWindowVisible(hwnd)) return;
     HDC dc = GetDCEx(hwnd, nullptr, DCX_CACHE | DCX_CLIPSIBLINGS | DCX_CLIPCHILDREN);
     if (!dc) return;
+    BlitToWindow(dc, hwnd, area);
+    ::ReleaseDC(hwnd, dc);
+}
+
+// Convert one area of the 8-bit screen and copy it into the window.
+void Surface::BlitToWindow(HDC dc, HWND hwnd, const RECT& area)
+{
     POINT dst = { area.left, area.top };
-    if (hwnd) ScreenToClient(hwnd, &dst);
+    ScreenToClient(hwnd, &dst);
     int w = area.right - area.left, h = area.bottom - area.top;
+    if (w <= 0 || h <= 0) return;
     if (g_cfg.perf) g_perf.presentPx += (long long)w * h;
     if (EnsureFront(width, height)) {
         UpdateLut();
@@ -559,7 +569,6 @@ void Surface::Present(const RECT* r)
             for (int x = 0; x < w; x++) drow[x] = g_lut[srow[x]];
         }
         BitBlt(dc, dst.x, dst.y, w, h, g_frontDC, area.left, area.top, SRCCOPY);
-        ::ReleaseDC(hwnd, dc);
         return;
     }
     // Fallback (no memory for the front buffer).
@@ -567,10 +576,112 @@ void Surface::Present(const RECT* r)
     // area.top and is exactly h rows tall. With a top-down DIB and a source
     // rectangle that does not span the whole height, GDI may count the
     // source Y from the bottom, which put tile updates at the wrong place.
+    BMI256 bmi = {};
+    bmi.h.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.h.biWidth = width;
     bmi.h.biHeight = -h;
+    bmi.h.biPlanes = 1;
+    bmi.h.biBitCount = 8;
+    bmi.h.biCompression = BI_RGB;
+    bmi.h.biClrUsed = 256;
+    BuildColorTable(bmi.c);
     StretchDIBits(dc, dst.x, dst.y, w, h, area.left, 0, w, h, bits + (size_t)area.top * pitch,
                   (BITMAPINFO*)&bmi, DIB_RGB_COLORS, SRCCOPY);
-    ::ReleaseDC(hwnd, dc);
+}
+
+// ---------------------------------------------------------------------------
+// Batched screen updates (batch_updates=1, the default)
+//
+// The game sends thousands of tiny tile updates per second. Instead of one
+// window copy each, mark 32x32 cells of the screen as changed; a helper
+// thread sends the changed cells to the game window once per display refresh,
+// merged into a few rectangles. It only ever draws into the game window and
+// does nothing when nothing changed.
+// ---------------------------------------------------------------------------
+static const int kCell = 32;
+static std::vector<BYTE> g_dirty;
+static int  g_dirtyCols = 0, g_dirtyRows = 0;
+static bool g_anyDirty = false;
+static HANDLE g_flushThread = nullptr;
+static void FlushDirty();
+
+static DWORD WINAPI FlushThread(LPVOID)
+{
+    typedef HRESULT (WINAPI* DwmFlushFn)();
+    HMODULE dwm = LoadLibraryA("dwmapi.dll");
+    DwmFlushFn dwmFlush = dwm ? (DwmFlushFn)GetProcAddress(dwm, "DwmFlush") : nullptr;
+    for (;;) {
+        double t = NowMs();
+        // Wait for the next desktop composition (display refresh); fall back
+        // to a short sleep if that is unavailable or returns at once.
+        if (!dwmFlush || FAILED(dwmFlush()) || NowMs() - t < 2) Sleep(5);
+        FlushDirty();
+    }
+}
+
+void Surface::Update(const RECT& r)
+{
+    if (!g_cfg.batch || (g_dd && g_dd->exclusive)) { Present(&r); return; }
+    int cols = (width + kCell - 1) / kCell, rows = (height + kCell - 1) / kCell;
+    if (cols != g_dirtyCols || rows != g_dirtyRows) {
+        g_dirty.assign((size_t)cols * rows, 0);
+        g_dirtyCols = cols; g_dirtyRows = rows;
+    }
+    RECT a = r, bounds = { 0, 0, width, height };
+    if (!IntersectRect(&a, &a, &bounds)) return;
+    for (int cy = a.top / kCell; cy <= (a.bottom - 1) / kCell; cy++)
+        memset(&g_dirty[(size_t)cy * cols + a.left / kCell], 1, (a.right - 1) / kCell - a.left / kCell + 1);
+    g_anyDirty = true;
+    if (!g_flushThread) g_flushThread = CreateThread(nullptr, 0, FlushThread, nullptr, 0, nullptr);
+}
+
+static void FlushDirty()
+{
+    AutoLock l;
+    Surface* p = g_primary;
+    if (!g_anyDirty || !p || p->locked || p->dcOut) return;
+    if (g_dirtyCols != (p->width + kCell - 1) / kCell || g_dirtyRows != (p->height + kCell - 1) / kCell) return;
+    double perfStart = g_cfg.perf ? NowMs() : 0;
+    HWND hwnd = (p->clipper && p->clipper->hwnd) ? p->clipper->hwnd : nullptr;
+    RECT clip;
+    if (hwnd && IsWindowVisible(hwnd)) {
+        SyncWindowOrigin();
+        if (p->GetClipRect(&clip)) {
+            HDC dc = GetDCEx(hwnd, nullptr, DCX_CACHE | DCX_CLIPSIBLINGS | DCX_CLIPCHILDREN);
+            if (dc) {
+                // Merge each row's runs of changed cells, and extend a run
+                // downwards while the next row has the same run.
+                struct Run { int c0, c1, r0, r1; };
+                std::vector<Run> open, done;
+                for (int cy = 0; cy <= g_dirtyRows; cy++) {
+                    std::vector<Run> next;
+                    if (cy < g_dirtyRows) {
+                        const BYTE* row = &g_dirty[(size_t)cy * g_dirtyCols];
+                        for (int c = 0; c < g_dirtyCols;) {
+                            if (!row[c]) { c++; continue; }
+                            int c0 = c;
+                            while (c < g_dirtyCols && row[c]) c++;
+                            Run run = { c0, c, cy, cy + 1 };
+                            for (auto it = open.begin(); it != open.end(); ++it)
+                                if (it->c0 == c0 && it->c1 == c) { run.r0 = it->r0; open.erase(it); break; }
+                            next.push_back(run);
+                        }
+                    }
+                    done.insert(done.end(), open.begin(), open.end());
+                    open.swap(next);
+                }
+                for (const Run& run : done) {
+                    RECT a = { run.c0 * kCell, run.r0 * kCell, run.c1 * kCell, run.r1 * kCell };
+                    if (IntersectRect(&a, &a, &clip)) p->BlitToWindow(dc, hwnd, a);
+                    if (g_cfg.perf) g_perf.presents++;
+                }
+                ::ReleaseDC(hwnd, dc);
+            }
+        }
+    }
+    std::fill(g_dirty.begin(), g_dirty.end(), (BYTE)0);
+    g_anyDirty = false;
+    if (perfStart) g_perf.presentMs += NowMs() - perfStart;
 }
 
 // Redraw everything the game has drawn - but not other parts of the window
@@ -769,7 +880,7 @@ HRESULT Surface::Lock(LPRECT r, LPDDSURFACEDESC d, DWORD, HANDLE)
 HRESULT Surface::Unlock(LPVOID)
 {
     AutoLock l;
-    if (locked && isPrimary) { UnionRect(&drawn, &drawn, &lockRect); Present(&lockRect); }
+    if (locked && isPrimary) { UnionRect(&drawn, &drawn, &lockRect); Update(lockRect); }
     locked = false;
     return DD_OK;
 }
@@ -909,7 +1020,7 @@ HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRe
         BYTE c = (BYTE)fx->dwFillColor;
         for (int y = clip.top; y < clip.bottom; y++)
             memset(bits + (size_t)y * pitch + clip.left, c, clip.right - clip.left);
-        if (isPrimary) { UnionRect(&drawn, &drawn, &clip); Present(&clip); }
+        if (isPrimary) { UnionRect(&drawn, &drawn, &clip); Update(clip); }
         return DD_OK;
     }
 
@@ -920,7 +1031,7 @@ HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRe
             BYTE c = (fx && fx->dwROP == WHITENESS) ? 255 : 0;
             for (int y = clip.top; y < clip.bottom; y++)
                 memset(bits + (size_t)y * pitch + clip.left, c, clip.right - clip.left);
-            if (isPrimary) { UnionRect(&drawn, &drawn, &clip); Present(&clip); }
+            if (isPrimary) { UnionRect(&drawn, &drawn, &clip); Update(clip); }
             return DD_OK;
         }
         LogF("Blt: no source, flags=%08lX", flags);
@@ -981,7 +1092,7 @@ HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRe
         // older window layout); smaller updates extend it.
         if ((dst.right - dst.left) * (dst.bottom - dst.top) > 200000) drawn = clip;
         else UnionRect(&drawn, &drawn, &clip);
-        Present(&clip);
+        Update(clip);
     }
     return DD_OK;
 }

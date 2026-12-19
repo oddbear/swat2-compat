@@ -46,6 +46,17 @@ These changes make the Steam release of *Police Quest: SWAT 2* (1998) run on a
   window moves, the map view is restored from the emulated screen, only inside
   the game window. Nothing is ever drawn onto the desktop.
 
+### Performance
+
+* The 8-bit screen is converted to 32-bit pixels with a lookup table and copied
+  to the window with `BitBlt`.
+* The game sends thousands of tiny tile updates per second. With
+  `batch_updates=1` (default) they are collected as changed 32x32 cells and sent
+  to the game window once per display refresh from a helper thread, merged into
+  a few rectangles. The game's own thread then only draws into memory.
+* Re-created palettes with unchanged colours no longer force a full redraw.
+* `perf=1` (with `log=1`) writes a timing line per second to `ddraw.log`.
+
 ### Diagnostics
 
 With `log=1`, `ddraw.log` records surfaces, palettes, colour keys and GDI

@@ -17,6 +17,7 @@ struct Config {
     int  fullscreenMode;   // 0 = stretch to window, 1 = change real display mode (32bpp)
     int  refreshMs;        // re-present the whole primary every N ms (0 = off)
     bool perf;             // log drawing timings once per second
+    bool batch;            // collect screen updates and send them once per display refresh
 };
 
 extern Config g_cfg;
