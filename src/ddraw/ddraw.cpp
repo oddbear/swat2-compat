@@ -31,6 +31,7 @@ static Surface* g_primary  = nullptr;  // the current primary surface
 static void StartRefresh();
 static void WatchWindow(HWND h);
 static void CheckDumpKey();
+static DWORD WINAPI DumpKeyThread(LPVOID);
 static Surface* g_largest = nullptr; // largest offscreen surface (diagnostic dump)
 
 static LONG g_diag = 0, g_diagBlt = 0; // limit noisy diagnostics
@@ -591,6 +592,7 @@ HRESULT Surface::Lock(LPRECT r, LPDDSURFACEDESC d, DWORD, HANDLE)
     d->lpSurface = bits + (size_t)lr.top * pitch + lr.left;
     lockRect = lr;
     locked = true;
+    if (this == g_largest) { static LONG n = 0; if (n++ < 50) LogF("MapBuf Lock (%ld,%ld)-(%ld,%ld)", lr.left, lr.top, lr.right, lr.bottom); }
     if (isPrimary) DIAG("Primary %p Lock (%ld,%ld)-(%ld,%ld)", this, lr.left, lr.top, lr.right, lr.bottom);
     if (memDC) GdiFlush();
     LeaveCriticalSection(&g_lock);
@@ -782,10 +784,17 @@ HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRe
         my = (fx->dwDDFX & DDBLTFX_MIRRORUPDOWN) != 0;
     }
 
-    if (isPrimary) CheckDumpKey();
-    if (isPrimary) DIAGB("Primary %p Blt dst=(%ld,%ld)-(%ld,%ld) clip=(%ld,%ld)-(%ld,%ld) src=%p %dx%d flags=%08lX hwnd=%p",
-        this, dst.left, dst.top, dst.right, dst.bottom, clip.left, clip.top, clip.right, clip.bottom,
-        src, src->width, src->height, flags, clipper ? clipper->hwnd : nullptr);
+    if (isPrimary) {
+        bool big = (dst.right - dst.left) * (dst.bottom - dst.top) > 200000;
+        if (big) DIAG("Primary FULL Blt dst=(%ld,%ld)-(%ld,%ld) src=(%ld,%ld)-(%ld,%ld) of %p %dx%d flags=%08lX",
+                      dst.left, dst.top, dst.right, dst.bottom, sr.left, sr.top, sr.right, sr.bottom, src, src->width, src->height, flags);
+        else DIAGB("Primary Blt dst=(%ld,%ld)-(%ld,%ld) src=(%ld,%ld)-(%ld,%ld) of %p flags=%08lX",
+                   dst.left, dst.top, dst.right, dst.bottom, sr.left, sr.top, sr.right, sr.bottom, src, flags);
+    } else if (this == g_largest) {
+        static LONG n = 0;
+        if (n++ < 200) LogF("MapBuf Blt dst=(%ld,%ld)-(%ld,%ld) src=(%ld,%ld)-(%ld,%ld) of %p %dx%d flags=%08lX",
+                            dst.left, dst.top, dst.right, dst.bottom, sr.left, sr.top, sr.right, sr.bottom, src, src->width, src->height, flags);
+    }
     BlitGeneric(this, dst, clip, src, sr, useKey, lo, hi, mx, my);
     if (isPrimary) Present(&clip);
     return DD_OK;
@@ -891,6 +900,8 @@ HRESULT DDraw::CreateSurface(LPDDSURFACEDESC desc, LPDIRECTDRAWSURFACE* out, IUn
 
     if (s->isPrimary) {
         StartRefresh();
+        static bool dumpThread = false;
+        if (!dumpThread) { dumpThread = true; CreateThread(nullptr, 0, DumpKeyThread, nullptr, 0, nullptr); }
         // Other components (e.g. DirectShow's movie renderer) also create
         // primaries. The game's primary is the one that owns the palette, so
         // only take over when there is none yet; SetPalette claims it too.
@@ -1095,11 +1106,17 @@ static void WriteBmp(const char* name, Surface* s, const RECT& r)
     LogF("dump: wrote %s (%dx%d)", name, w, h);
 }
 
+static DWORD WINAPI DumpKeyThread(LPVOID)
+{
+    for (;;) { Sleep(50); CheckDumpKey(); }
+}
+
 static void CheckDumpKey()
 {
     static bool wasDown = false;
     bool down = (GetAsyncKeyState(VK_F11) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000);
     if (down && !wasDown && g_primary) {
+        AutoLock l;
         RECT clip;
         if (g_primary->GetClipRect(&clip)) WriteBmp("ddraw_dump_screen.bmp", g_primary, clip);
         if (g_largest) WriteBmp("ddraw_dump_surface.bmp", g_largest, RECT{ 0, 0, g_largest->width, g_largest->height });
