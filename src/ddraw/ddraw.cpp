@@ -294,6 +294,9 @@ public:
         if (nc) nc->AddRef();
         if (clipper) clipper->Release();
         clipper = nc;
+        // The game's own screen surface is the one it attaches a clipper to
+        // (movie playback creates extra primaries without one).
+        if (isPrimary && nc && g_primary != this) { LogF("Primary %p: clipper attached, tracking it as the game screen", this); g_primary = this; }
         return DD_OK;
     }
     STDMETHOD(SetColorKey)(DWORD flags, LPDDCOLORKEY k) override {
@@ -529,7 +532,11 @@ Surface::~Surface()
     if (palette) palette->Release();
     if (clipper) clipper->Release();
     if (backBuffer) backBuffer->Release();
-    if (g_primary == this) g_primary = nullptr;
+    if (g_primary == this) {
+        g_primary = nullptr;
+        for (Surface* o : g_allSurfaces)
+            if (o != this && o->isPrimary && (!g_primary || (o->clipper && !g_primary->clipper))) g_primary = o;
+    }
     if (g_largest == this) g_largest = nullptr;
     g_allSurfaces.erase(std::remove(g_allSurfaces.begin(), g_allSurfaces.end(), this), g_allSurfaces.end());
     magic = 0;
@@ -775,6 +782,7 @@ static void BlitGeneric(Surface* d, const RECT& dst, const RECT& clip, Surface* 
 HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRect, DWORD flags, LPDDBLTFX fx)
 {
     AutoLock l;
+    if (isPrimary && clipper && g_primary != this) { LogF("Primary %p: game draws here, tracking it as the game screen", this); g_primary = this; }
     if (isPrimary) SyncWindowOrigin();
     RECT full = { 0, 0, width, height };
     RECT dst = dstRect ? *dstRect : full;
@@ -848,8 +856,8 @@ HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRe
 
     if (isPrimary) {
         bool big = (dst.right - dst.left) * (dst.bottom - dst.top) > 200000;
-        if (big) DIAG("Primary FULL Blt dst=(%ld,%ld)-(%ld,%ld) src=(%ld,%ld)-(%ld,%ld) of %p %dx%d flags=%08lX",
-                      dst.left, dst.top, dst.right, dst.bottom, sr.left, sr.top, sr.right, sr.bottom, src, src->width, src->height, flags);
+        if (big) DIAG("Primary %p FULL Blt dst=(%ld,%ld)-(%ld,%ld) src=(%ld,%ld)-(%ld,%ld) of %p %dx%d flags=%08lX",
+                      this, dst.left, dst.top, dst.right, dst.bottom, sr.left, sr.top, sr.right, sr.bottom, src, src->width, src->height, flags);
         else DIAGB("Primary Blt dst=(%ld,%ld)-(%ld,%ld) src=(%ld,%ld)-(%ld,%ld) of %p flags=%08lX",
                    dst.left, dst.top, dst.right, dst.bottom, sr.left, sr.top, sr.right, sr.bottom, src, flags);
     } else if (this == g_largest) {
@@ -968,7 +976,7 @@ HRESULT DDraw::CreateSurface(LPDDSURFACEDESC desc, LPDIRECTDRAWSURFACE* out, IUn
         // Other components (e.g. DirectShow's movie renderer) also create
         // primaries. The game's primary is the one that owns the palette, so
         // only take over when there is none yet; SetPalette claims it too.
-        if (!g_primary || !g_primary->palette) g_primary = s;
+        if (!g_primary || (!g_primary->palette && !g_primary->clipper)) g_primary = s;
         if ((desc->dwFlags & DDSD_BACKBUFFERCOUNT) && desc->dwBackBufferCount) {
             Surface* bb = new Surface();
             bb->caps = DDSCAPS_BACKBUFFER | DDSCAPS_VIDEOMEMORY;
