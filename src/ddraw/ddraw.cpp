@@ -1822,7 +1822,34 @@ static void __stdcall ClampViewPort(BYTE* vp)
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
-static BYTE* g_refreshTramp; static BYTE* g_updateTramp;
+static BYTE* g_refreshTramp; static BYTE* g_updateTramp; static BYTE* g_setPosTramp;
+
+// Diagnostics (log=1): CViewPort::SetPosition calls with the view and map
+// buffer state before and after.
+static void LogViewState(const char* when, BYTE* vp)
+{
+    __try {
+        BYTE* surf = *(BYTE**)(vp + 4);
+        LONG* v = (LONG*)vp; LONG* sf = (LONG*)surf;
+        BYTE* map = *(BYTE**)(surf + 0x2c);
+        LogF("  %s: pos=(%ld,%ld) view=%ldx%ld margin=(%ld,%ld) max origin tiles=(%ld,%ld) max pos=(%ld,%ld) | "
+             "buffer tiles=(%ld,%ld)-(%ld,%ld) of %ldx%ld, px=(%ld,%ld)-(%ld,%ld), tile=%ldx%ld | map tiles=%ldx%ld",
+             when, v[0x30/4], v[0x34/4], v[0x28/4], v[0x2c/4], v[0x40/4], v[0x44/4], v[0x50/4], v[0x54/4], v[0x58/4], v[0x5c/4],
+             sf[0x50/4], sf[0x54/4], sf[0x58/4], sf[0x5c/4], sf[0x3c/4], sf[0x40/4],
+             sf[0x70/4], sf[0x74/4], sf[0x78/4], sf[0x7c/4], sf[0x44/4], sf[0x48/4],
+             map ? *(LONG*)(map + 4) : -1, map ? *(LONG*)(map + 8) : -1);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+typedef int (__fastcall* SetPosFn)(BYTE*, void*, LONG, LONG, int);
+static int __fastcall Hook_ViewSetPosition(BYTE* vp, void* edx, LONG x, LONG y, int force)
+{
+    static LONG n = 0;
+    bool log = g_cfg.log && n++ < 400;
+    if (log) { LogF("CViewPort::SetPosition(%ld, %ld, %d)", x, y, force); LogViewState("before", vp); }
+    int r = ((SetPosFn)g_setPosTramp)(vp, edx, x, y, force);
+    if (log) { LogF("  -> %d", r); LogViewState("after", vp); }
+    return r;
+}
 static __declspec(naked) void Hook_ViewRefresh()
 {
     __asm { push ecx
@@ -1860,7 +1887,7 @@ static BYTE* DetourPrologue(BYTE* fn, const BYTE* expect, void* hook)
 static void InstallViewClamp()
 {
     static bool done = false;
-    if (done || !g_cfg.clampView) return;
+    if (done || (!g_cfg.clampView && !g_cfg.log)) return;
     HMODULE te = GetModuleHandleA("TileEngine.dll");
     if (!te) return;
     done = true;
@@ -1868,6 +1895,10 @@ static void InstallViewClamp()
     BYTE* update = (BYTE*)GetProcAddress(te, "?Update@CViewPort@@QAEXPAUtagRECT@@@Z");
     static const BYTE refreshStart[5] = { 0x83, 0xEC, 0x20, 0x53, 0x56 };
     static const BYTE updateStart[5] = { 0x83, 0xEC, 0x30, 0x53, 0x56 };
+    BYTE* setPos = (BYTE*)GetProcAddress(te, "?SetPosition@CViewPort@@QAEHUtagPOINT@@H@Z");
+    static const BYTE setPosStart[5] = { 0x83, 0xEC, 0x10, 0x53, 0x55 };
+    if (setPos && g_cfg.log) g_setPosTramp = DetourPrologue(setPos, setPosStart, (void*)Hook_ViewSetPosition);
+    if (!g_cfg.clampView) { LogF("map view logging: %s", g_setPosTramp ? "on" : "off"); return; }
     if (refresh && update) {
         g_refreshTramp = DetourPrologue(refresh, refreshStart, (void*)Hook_ViewRefresh);
         g_updateTramp = DetourPrologue(update, updateStart, (void*)Hook_ViewUpdateRect);
