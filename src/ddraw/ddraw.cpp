@@ -473,7 +473,12 @@ void Surface::Present(const RECT* r)
     POINT dst = { area.left, area.top };
     if (hwnd) ScreenToClient(hwnd, &dst);
     int w = area.right - area.left, h = area.bottom - area.top;
-    StretchDIBits(dc, dst.x, dst.y, w, h, area.left, area.top, w, h, bits,
+    // Describe only the rows being sent: a bitmap that starts at row
+    // area.top and is exactly h rows tall. With a top-down DIB and a source
+    // rectangle that does not span the whole height, GDI may count the
+    // source Y from the bottom, which put tile updates at the wrong place.
+    bmi.h.biHeight = -h;
+    StretchDIBits(dc, dst.x, dst.y, w, h, area.left, 0, w, h, bits + (size_t)area.top * pitch,
                   (BITMAPINFO*)&bmi, DIB_RGB_COLORS, SRCCOPY);
     ::ReleaseDC(hwnd, dc);
 }
