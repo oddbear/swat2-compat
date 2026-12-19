@@ -300,8 +300,14 @@ public:
         return DD_OK;
     }
     STDMETHOD(SetColorKey)(DWORD flags, LPDDCOLORKEY k) override {
-        if (flags & DDCKEY_SRCBLT) { hasSrcKey = k != nullptr; if (k) srcKey = *k; }
-        if (flags & DDCKEY_DESTBLT) { hasDestKey = k != nullptr; if (k) destKey = *k; }
+        // Like DirectDraw, the high value only counts with DDCKEY_COLORSPACE;
+        // otherwise it may be uninitialised and must be ignored.
+        DDCOLORKEY key = {};
+        if (k) { key = *k; if (!(flags & DDCKEY_COLORSPACE)) key.dwColorSpaceHighValue = key.dwColorSpaceLowValue; }
+        static LONG n = 0;
+        if (k && n++ < 60) LogF("SetColorKey(%p %dx%d, flags=%08lX, lo=%08lX hi=%08lX)", this, width, height, flags, k->dwColorSpaceLowValue, k->dwColorSpaceHighValue);
+        if (flags & DDCKEY_SRCBLT) { hasSrcKey = k != nullptr; if (k) srcKey = key; }
+        if (flags & DDCKEY_DESTBLT) { hasDestKey = k != nullptr; if (k) destKey = key; }
         return DD_OK;
     }
     STDMETHOD(SetOverlayPosition)(LONG, LONG) override { return DDERR_NOTAOVERLAYSURFACE; }
@@ -850,7 +856,7 @@ HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRe
     } else if ((flags & DDBLT_KEYSRC) && src->hasSrcKey) {
         useKey = true; lo = src->srcKey.dwColorSpaceLowValue; hi = src->srcKey.dwColorSpaceHighValue;
     }
-    if (hi < lo) hi = lo;
+    if (hi < lo || hi > 255) hi = lo;
     if (flags & (DDBLT_KEYDEST | DDBLT_KEYDESTOVERRIDE)) LogF("Blt: destination colour key not supported");
 
     bool mx = false, my = false;
@@ -971,7 +977,12 @@ HRESULT DDraw::CreateSurface(LPDDSURFACEDESC desc, LPDIRECTDRAWSURFACE* out, IUn
         delete s;
         return DDERR_OUTOFMEMORY;
     }
-    if (desc->dwFlags & DDSD_CKSRCBLT) { s->hasSrcKey = true; s->srcKey = desc->ddckCKSrcBlt; }
+    if (desc->dwFlags & DDSD_CKSRCBLT) {
+        s->hasSrcKey = true; s->srcKey = desc->ddckCKSrcBlt;
+        static LONG n = 0;
+        if (n++ < 60) LogF("CreateSurface key %dx%d lo=%08lX hi=%08lX", w, h, s->srcKey.dwColorSpaceLowValue, s->srcKey.dwColorSpaceHighValue);
+        s->srcKey.dwColorSpaceHighValue = s->srcKey.dwColorSpaceLowValue;
+    }
     if (desc->dwFlags & DDSD_CKDESTBLT) { s->hasDestKey = true; s->destKey = desc->ddckCKDestBlt; }
 
     { AutoLock l; g_allSurfaces.push_back(s); }
