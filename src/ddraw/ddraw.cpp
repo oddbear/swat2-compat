@@ -1884,13 +1884,44 @@ static BYTE* DetourPrologue(BYTE* fn, const BYTE* expect, void* hook)
     return t;
 }
 
+// ---------------------------------------------------------------------------
+// Scrolling on maps narrower (or shorter) than the window (fix_narrow_maps=1)
+//
+// CMapSurface::ScrollRelative refuses to move the map buffer when its new
+// origin would be negative. When a map is narrower than the window's map
+// buffer (a large window on a small level), the game itself places the
+// buffer at a negative origin (map width - buffer width), so every later
+// scroll in the other direction is refused too: the view moves past the
+// buffer, the screen shows strips of wrong map and scrolling stops. Its only
+// caller, CViewPort::SetPosition, never asks for an origin below the one the
+// game set itself, so the two sign checks are removed (jumps replaced by NOPs).
+// ---------------------------------------------------------------------------
+static void InstallNarrowMapFix(HMODULE te)
+{
+    BYTE* fn = (BYTE*)GetProcAddress(te, "?ScrollRelative@CMapSurface@@QAEHHH@Z");
+    static const BYTE x[4] = { 0x03, 0xCA, 0x78, 0x3B }, y[4] = { 0x03, 0xD3, 0x78, 0x34 };
+    if (!fn || memcmp(fn + 0x40, x, 4) != 0 || memcmp(fn + 0x47, y, 4) != 0) {
+        LogF("narrow map fix: not applied (unknown TileEngine.dll)");
+        return;
+    }
+    DWORD old;
+    if (!VirtualProtect(fn + 0x42, 9, PAGE_EXECUTE_READWRITE, &old)) return;
+    fn[0x42] = fn[0x43] = 0x90;
+    fn[0x49] = fn[0x4a] = 0x90;
+    VirtualProtect(fn + 0x42, 9, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), fn + 0x42, 9);
+    LogF("narrow map fix: applied");
+}
+
 static void InstallViewClamp()
 {
     static bool done = false;
-    if (done || (!g_cfg.clampView && !g_cfg.log)) return;
+    if (done) return;
     HMODULE te = GetModuleHandleA("TileEngine.dll");
     if (!te) return;
     done = true;
+    if (g_cfg.fixNarrowMaps) InstallNarrowMapFix(te);
+    if (!g_cfg.clampView && !g_cfg.log) return;
     BYTE* refresh = (BYTE*)GetProcAddress(te, "?Refresh@CViewPort@@QAEXXZ");
     BYTE* update = (BYTE*)GetProcAddress(te, "?Update@CViewPort@@QAEXPAUtagRECT@@@Z");
     static const BYTE refreshStart[5] = { 0x83, 0xEC, 0x20, 0x53, 0x56 };

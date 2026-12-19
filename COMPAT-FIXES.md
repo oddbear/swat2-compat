@@ -54,6 +54,13 @@ These changes make the Steam release of *Police Quest: SWAT 2* (1998) run on a
   `batch_updates=1` (default) they are collected as changed 32x32 cells and sent
   to the game window once per display refresh from a helper thread, merged into
   a few rectangles. The game's own thread then only draws into memory.
+* **Small levels in a large window.** When a level's map is narrower than the
+  window's map buffer, the game places the buffer at a negative origin, and
+  TileEngine's `CMapSurface::ScrollRelative` then refuses every later scroll
+  (it rejects negative origins). The view moved past the buffer: strips of
+  wrong map at the start of the level and no scrolling down. With
+  `fix_narrow_maps=1` (default) ddraw.dll removes those two sign checks in
+  memory, only if the code bytes match.
 * **Game speed.** The game paces itself with 50-80 ms window timers. Windows
   10/11 deliver them in ~15.6 ms steps (50 ms becomes 62.5 ms), so the game ran
   at about 80% speed; `timeBeginPeriod` no longer helps with window timers. With
