@@ -1062,10 +1062,35 @@ HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRe
 
     RECT sfull = { 0, 0, src->width, src->height };
     RECT sr = srcRect ? *srcRect : sfull;
+    // The game sometimes places a large (maximized) map view partly beyond its
+    // map buffer, e.g. at the bottom edge when a level starts. DirectDraw
+    // refuses that copy, which leaves the previous level's picture on screen
+    // with the game's later tile updates on top (strips of misplaced map).
+    // Instead, show what the game expects: the part of the buffer that exists
+    // in place, and black for the rest of the view.
+    if (isPrimary && src == g_largest && !(flags & (DDBLT_COLORFILL | DDBLT_DDFX)) &&
+        sr.right - sr.left == dst.right - dst.left && sr.bottom - sr.top == dst.bottom - dst.top &&
+        (sr.left < 0 || sr.top < 0 || sr.right > src->width || sr.bottom > src->height)) {
+        RECT valid;
+        if (IntersectRect(&valid, &sr, &sfull)) {
+            static LONG n = 0;
+            if (n++ < 50) LogF("view beyond map buffer: src=(%ld,%ld)-(%ld,%ld) of %dx%d, showing (%ld,%ld)-(%ld,%ld), rest black",
+                               sr.left, sr.top, sr.right, sr.bottom, src->width, src->height,
+                               valid.left, valid.top, valid.right, valid.bottom);
+            for (int y = clip.top; y < clip.bottom; y++)
+                memset(bits + (size_t)y * pitch + clip.left, 0, clip.right - clip.left);
+            UnionRect(&drawn, &drawn, &clip);
+            Update(clip);
+            LONG ox = dst.left - sr.left, oy = dst.top - sr.top;
+            sr = valid;
+            dst = { valid.left + ox, valid.top + oy, valid.right + ox, valid.bottom + oy };
+            if (!IntersectRect(&clip, &clip, &dst)) return DD_OK;
+        }
+    }
+
     // Like DirectDraw: a source rectangle outside the source surface, or a
     // destination outside a surface without a clipper, makes the whole Blt
-    // fail with DDERR_INVALIDRECT (nothing is drawn). The game sometimes asks
-    // for a view beyond its map buffer; drawing part of it showed wrong map.
+    // fail with DDERR_INVALIDRECT (nothing is drawn).
     if (sr.left < 0 || sr.top < 0 || sr.right > src->width || sr.bottom > src->height ||
         sr.right <= sr.left || sr.bottom <= sr.top ||
         (!isPrimary && (dst.left < 0 || dst.top < 0 || dst.right > width || dst.bottom > height))) {
