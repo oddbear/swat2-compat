@@ -90,7 +90,9 @@ Full decompilation and recompilation of `SWAT.exe` (4 MB of 1998 MFC code) is
 not practical. Instead, the replaced pieces are built from source here, and
 the binary changes are small, documented and verified byte patches.
 
-## Required one-time step: remove the old compatibility flags
+## One-time step: remove the old compatibility flags
+
+`swat2-install.exe` does this for you. By hand:
 
 `SWAT.exe` has the compatibility flags **"Reduced color mode (16-bit)"** and
 **"Windows XP SP3"** set. They turn the slow emulation back on, so remove them:
@@ -107,14 +109,15 @@ Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Ap
 
 ```bat
 src\ddraw\build.bat "<game folder>"                 :: builds ddraw.dll and copies it there (needs VS 2019+ C++)
-python tools\patch_binaries.py "<game folder>"      :: applies the byte patches (safe to re-run)
-python tools\patch_binaries.py "<game folder>" --revert
+src\installer\build.bat                             :: builds tools\swat2-install.exe with that ddraw.dll inside
+tools\swat2-install.exe "<game folder>"             :: installs everything (safe to re-run)
+tools\swat2-install.exe "<game folder>" --uninstall
 ```
 
-To uninstall everything, delete `ddraw.dll` and run the revert command. You
-can also `git checkout` the baseline commit.
+`python tools\patch_binaries.py "<game folder>" [--revert]` does only the
+byte patches. You can also `git checkout` the baseline commit.
 
 ## Troubleshooting
 
 Set `log=1` in `ddraw.ini` and check `ddraw.log`. If Steam's "verify files"
-restores `TileEngine.dll`, run `tools\patch_binaries.py` again.
+restores `TileEngine.dll`, run `swat2-install.exe` again.

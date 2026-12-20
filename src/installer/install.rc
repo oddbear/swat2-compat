@@ -1,0 +1,3 @@
+// The compatibility layer files, built into the installer.
+101 RCDATA "..\\..\\ddraw.dll"
+102 RCDATA "..\\..\\ddraw.ini"

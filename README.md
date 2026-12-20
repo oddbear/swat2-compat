@@ -4,47 +4,53 @@ Makes *Police Quest: SWAT 2* (1998) run properly on a normal 32-bit-colour
 Windows 10/11 desktop, with correct colours, a correctly drawn map and working
 intro movies, without compatibility modes or 256-colour emulation.
 
-It consists of:
+## Install
+
+1. Download **`SWAT2-compat-<version>.zip`** from the
+   [latest release](https://github.com/oddbear/swat2-compat/releases/latest)
+   and unzip it anywhere.
+2. Close the game, then double-click **`swat2-install.exe`**.
+3. Start the game as usual (from Steam is fine).
+
+The installer finds the game by itself: in its own folder, the folder above
+it, or your Steam libraries. If it can't, it asks you for the folder. It
+needs no admin rights and nothing else installed. It:
+
+1. applies two verified byte patches to the game's `TileEngine.dll`, which
+   skip its "8-bit display required" check and the "performs best in 640x480"
+   message box. It only changes bytes that match exactly, so an unknown game
+   version is left alone;
+2. copies `ddraw.dll` into the game folder (a `ddraw.dll` that isn't this
+   one is kept as `ddraw.dll.bak`) and `ddraw.ini` (an existing one is kept);
+3. removes the compatibility settings the Steam release puts on `SWAT.exe`
+   ("Reduced color mode", "Windows XP SP3"), which turn the slow emulation
+   back on.
+
+It is safe to run again, for example after Steam's "verify files" restores
+`TileEngine.dll`. To uninstall, run `swat2-install.exe --uninstall` (the
+compatibility settings are not put back).
+
+The zip also has the save editor and `missions.ps1` (see below); the
+installer copies them into the game's `tools` folder.
+
+**No game files are included.** You need your own copy of the game (tested
+with the Steam release). This project is not affiliated with or endorsed by
+the owners of *Police Quest* or *SWAT 2*.
+
+## What's in the repository
 
 * **`ddraw.dll`** – a small software DirectDraw built from the source in
   `src/ddraw/`. It gives the game the 8-bit palettized surfaces it expects,
   converts them with the game's palette and draws them into the game window.
   It also registers the Indeo video/audio codecs that ship with the game, for
   the game process only.
-* **`swat2-patch.exe`** (source in `src/patcher/`) – two verified byte
-  patches to the game's `TileEngine.dll` that skip its "8-bit display
-  required" check and the "performs best in 640x480" message box. It only
-  changes files whose bytes match exactly and can undo its changes with
-  `--revert`. It needs nothing installed. `tools/patch_binaries.py` does the
-  same with Python.
-* **`tools/missions.ps1`** – shows or changes which missions the game lists as
-  playable, to start any level for testing (see below).
 * **`ddraw.ini`** – settings (logging, codecs, colours, fullscreen).
-
-**No game files are included.** You need your own copy of the game (tested
-with the Steam release). This project is not affiliated with or endorsed by
-the owners of *Police Quest* or *SWAT 2*.
-
-## Install
-
-1. Copy `ddraw.dll` and `ddraw.ini` into the game folder (next to `SWAT.exe`).
-2. Apply the patches: copy `swat2-patch.exe` (from the
-   [releases](https://github.com/oddbear/swat2-compat/releases)) into the game
-   folder and double-click it. Or from a command prompt:
-
-   ```bat
-   swat2-patch.exe "<game folder>"
-   ```
-
-   It is safe to run again; patches already in place are skipped.
-
-3. Remove any compatibility mode from `SWAT.exe` (Properties → Compatibility →
-   untick everything). The Steam release sets "Reduced color mode" and
-   "Windows XP SP3", which turn the slow emulation back on.
-4. Start the game.
-
-To uninstall, delete `ddraw.dll` and `ddraw.ini` and run
-`swat2-patch.exe "<game folder>" --revert`.
+* **`src/installer/`** – the installer, with `ddraw.dll` and `ddraw.ini`
+  built into it. `tools/patch_binaries.py` does the byte patches alone, with
+  Python.
+* **`tools/missions.ps1`** – shows or changes which missions the game lists as
+  playable, to start any level for testing.
+* **`tools/SaveEditor/`** – the save editor.
 
 ## Play any mission (for testing)
 
@@ -98,11 +104,12 @@ To build it: `dotnet publish tools\SaveEditor -c Release -r win-x64
 ## Build
 
 Requires Visual Studio 2019 or later with the "Desktop development with C++"
-workload (the second line builds `tools\swat2-patch.exe`):
+workload (the second line builds `tools\swat2-install.exe`, which
+contains the `ddraw.dll` built by the first):
 
 ```bat
 src\ddraw\build.bat "<game folder>"
-src\patcher\build.bat
+src\installer\build.bat
 ```
 
 This builds `ddraw.dll` into the repository root and, if a folder is given,
