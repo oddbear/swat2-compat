@@ -61,6 +61,15 @@ These changes make the Steam release of *Police Quest: SWAT 2* (1998) run on a
   wrong map at the start of the level and no scrolling down. With
   `fix_narrow_maps=1` (default) ddraw.dll removes those two sign checks in
   memory, only if the code bytes match.
+* **Maps smaller than the window (crash).** The map buffer is sized from the
+  view (view / 32 px + a 2-tile margin). In 1998 no screen gave a buffer larger
+  than a map; a 2100x1260 view gives 68x42 tiles, more than the first
+  terrorist mission (58x56) or the last SWAT mission (60x40). TileEngine's
+  `CMapSurface::DrawTileRow` then reads tiles past the map rows and past the
+  end of the map, and the game crashed when such a level started. With
+  `fix_narrow_maps=1` ddraw.dll hooks `CViewPort::Resize` and limits the view
+  to the map, so the buffer is never larger than it; the rest of the map
+  window is painted black.
 * **Game speed.** The game paces itself with 50-80 ms window timers. Windows
   10/11 deliver them in ~15.6 ms steps (50 ms becomes 62.5 ms), so the game ran
   at about 80% speed; `timeBeginPeriod` no longer helps with window timers. With

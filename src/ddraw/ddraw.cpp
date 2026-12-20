@@ -38,6 +38,8 @@ static void CheckDumpKey();
 static DWORD WINAPI DumpKeyThread(LPVOID);
 static std::vector<Surface*> g_allSurfaces; // diagnostic dump
 static Surface* g_largest = nullptr; // largest offscreen surface (diagnostic dump)
+extern HWND g_viewHwnd;             // map window with a view limited to a small map
+extern SIZE g_viewLimit;            // that view's size (0 = not limited)
 
 static LONG g_diag = 0, g_diagBlt = 0; // limit noisy diagnostics
 #define DIAG(...) do { if (g_diag < 3000) { g_diag++; LogF(__VA_ARGS__); } } while (0)
@@ -1062,6 +1064,26 @@ HRESULT Surface::Blt(LPRECT dstRect, LPDIRECTDRAWSURFACE3 srcIface, LPRECT srcRe
 
     RECT sfull = { 0, 0, src->width, src->height };
     RECT sr = srcRect ? *srcRect : sfull;
+    // A view limited to a small map (LimitViewSize) leaves part of the map
+    // window that the game never draws; paint it black on each full-view copy.
+    if (isPrimary && src == g_largest && g_viewLimit.cx > 0 &&
+        dst.right - dst.left == g_viewLimit.cx && dst.bottom - dst.top == g_viewLimit.cy && IsWindow(g_viewHwnd)) {
+        RECT wr, pc;
+        GetClientRect(g_viewHwnd, &wr);
+        MapWindowPoints(g_viewHwnd, nullptr, (POINT*)&wr, 2);
+        if (GetClipRect(&pc) && IntersectRect(&wr, &wr, &pc)) {
+            LONG l = dst.left < wr.left ? wr.left : dst.left > wr.right ? wr.right : dst.left;
+            LONG r = dst.right < wr.left ? wr.left : dst.right > wr.right ? wr.right : dst.right;
+            for (LONG y = wr.top; y < wr.bottom; y++) {
+                BYTE* row = bits + (size_t)y * pitch;
+                if (y < dst.top || y >= dst.bottom) { memset(row + wr.left, 0, wr.right - wr.left); continue; }
+                if (l > wr.left) memset(row + wr.left, 0, l - wr.left);
+                if (wr.right > r) memset(row + r, 0, wr.right - r);
+            }
+            UnionRect(&drawn, &drawn, &wr);
+            Update(wr);
+        }
+    }
     // The game sometimes places a large (maximized) map view partly beyond its
     // map buffer, e.g. at the bottom edge when a level starts. DirectDraw
     // refuses that copy, which leaves the previous level's picture on screen
@@ -1913,6 +1935,73 @@ static void InstallNarrowMapFix(HMODULE te)
     LogF("narrow map fix: applied");
 }
 
+// ---------------------------------------------------------------------------
+// Maps smaller than the window (fix_narrow_maps=1)
+//
+// CViewPort::Resize sizes the map buffer from the view: view size / tile size
+// plus a margin. In 1998 the largest screens gave a buffer smaller than every
+// map. A large modern window gives a buffer larger than a small map (the first
+// terrorist mission is 58 tiles wide, the buffer 68), and the buffer drawing
+// (CMapSurface::DrawTileRow) reads tiles past the ends of the map rows and
+// past the end of the map itself: wrong tiles at the edge, then a crash.
+// Limit the view to the map, so the buffer is never larger than the map, and
+// paint the part of the map window beyond the view black (see Blt).
+//   CViewPort: +0x04 CMapSurface*, +0x0c HWND, +0x48/+0x4c margin in tiles
+//   CMapSurface: +0x2c CMap* (+4 width, +8 height in tiles), +0x44/+0x48 tile size
+// ---------------------------------------------------------------------------
+static BYTE* g_resizeTramp;
+HWND g_viewHwnd = nullptr;          // map window whose view is limited, if any
+SIZE g_viewLimit = {};              // the limited view size (0 = not limited)
+
+static void __stdcall LimitViewSize(BYTE* vp, LONG* size)
+{
+    __try {
+        BYTE* surf = *(BYTE**)(vp + 4);
+        BYTE* map = surf ? *(BYTE**)(surf + 0x2c) : nullptr;
+        if (!map) return;
+        LONG mw = *(LONG*)(map + 4), mh = *(LONG*)(map + 8);
+        LONG tw = *(LONG*)(surf + 0x44), th = *(LONG*)(surf + 0x48);
+        LONG mx = *(LONG*)(vp + 0x48), my = *(LONG*)(vp + 0x4c);
+        if (mw <= 0 || mh <= 0 || mw > 10000 || mh > 10000 || tw <= 0 || th <= 0 || tw > 256 || th > 256 ||
+            mx < 0 || my < 0 || mx > 16 || my > 16)
+            return;
+        // Buffer tiles = ceil(view / tile) + margin <= map tiles.
+        LONG maxW = (mw - mx) * tw, maxH = (mh - my) * th;
+        if (maxW < tw || maxH < th) return;
+        LONG w = size[0] < maxW ? size[0] : maxW, h = size[1] < maxH ? size[1] : maxH;
+        static LONG n = 0;
+        if (w != size[0] || h != size[1]) {
+            if (n++ < 50) LogF("map view %ldx%ld is larger than the %ldx%ld-tile map: limited to %ldx%ld",
+                               size[0], size[1], mw, mh, w, h);
+            size[0] = w; size[1] = h;
+            g_viewHwnd = *(HWND*)(vp + 0xc);
+            g_viewLimit = { w, h };
+        } else {
+            g_viewLimit = {};
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static __declspec(naked) void Hook_ViewResize()
+{
+    // thiscall Resize(SIZE): ecx = viewport, [esp+4] = cx, [esp+8] = cy
+    __asm { push ecx
+            lea eax, [esp + 8]
+            push eax
+            push ecx
+            call LimitViewSize
+            pop ecx
+            jmp g_resizeTramp }
+}
+
+static void InstallSmallMapFix(HMODULE te)
+{
+    BYTE* fn = (BYTE*)GetProcAddress(te, "?Resize@CViewPort@@QAEXUtagSIZE@@@Z");
+    static const BYTE start[5] = { 0x51, 0x8B, 0x44, 0x24, 0x08 };   // push ecx / mov eax,[esp+8]
+    if (fn) g_resizeTramp = DetourPrologue(fn, start, (void*)Hook_ViewResize);
+    LogF("small map fix: %s", g_resizeTramp ? "installed" : "not installed (unknown TileEngine.dll)");
+}
+
 static void InstallViewClamp()
 {
     static bool done = false;
@@ -1920,7 +2009,7 @@ static void InstallViewClamp()
     HMODULE te = GetModuleHandleA("TileEngine.dll");
     if (!te) return;
     done = true;
-    if (g_cfg.fixNarrowMaps) InstallNarrowMapFix(te);
+    if (g_cfg.fixNarrowMaps) { InstallNarrowMapFix(te); InstallSmallMapFix(te); }
     if (!g_cfg.clampView && !g_cfg.log) return;
     BYTE* refresh = (BYTE*)GetProcAddress(te, "?Refresh@CViewPort@@QAEXXZ");
     BYTE* update = (BYTE*)GetProcAddress(te, "?Update@CViewPort@@QAEXPAUtagRECT@@@Z");
