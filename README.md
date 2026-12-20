@@ -11,10 +11,12 @@ It consists of:
   converts them with the game's palette and draws them into the game window.
   It also registers the Indeo video/audio codecs that ship with the game, for
   the game process only.
-* **`tools/patch_binaries.py`** – two verified byte patches to the game's
-  `TileEngine.dll` that skip its "8-bit display required" check and the
-  "performs best in 640x480" message box. The script only changes files whose
-  bytes match exactly and can undo its changes with `--revert`.
+* **`swat2-patch.exe`** (source in `src/patcher/`) – two verified byte
+  patches to the game's `TileEngine.dll` that skip its "8-bit display
+  required" check and the "performs best in 640x480" message box. It only
+  changes files whose bytes match exactly and can undo its changes with
+  `--revert`. It needs nothing installed. `tools/patch_binaries.py` does the
+  same with Python.
 * **`tools/missions.ps1`** – shows or changes which missions the game lists as
   playable, to start any level for testing (see below).
 * **`ddraw.ini`** – settings (logging, codecs, colours, fullscreen).
@@ -26,11 +28,15 @@ the owners of *Police Quest* or *SWAT 2*.
 ## Install
 
 1. Copy `ddraw.dll` and `ddraw.ini` into the game folder (next to `SWAT.exe`).
-2. Apply the patches (needs Python 3):
+2. Apply the patches: copy `swat2-patch.exe` (from the
+   [releases](https://github.com/oddbear/swat2-compat/releases)) into the game
+   folder and double-click it. Or from a command prompt:
 
    ```bat
-   python tools\patch_binaries.py "<game folder>"
+   swat2-patch.exe "<game folder>"
    ```
+
+   It is safe to run again; patches already in place are skipped.
 
 3. Remove any compatibility mode from `SWAT.exe` (Properties → Compatibility →
    untick everything). The Steam release sets "Reduced color mode" and
@@ -38,7 +44,7 @@ the owners of *Police Quest* or *SWAT 2*.
 4. Start the game.
 
 To uninstall, delete `ddraw.dll` and `ddraw.ini` and run
-`python tools\patch_binaries.py "<game folder>" --revert`.
+`swat2-patch.exe "<game folder>" --revert`.
 
 ## Play any mission (for testing)
 
@@ -92,10 +98,11 @@ To build it: `dotnet publish tools\SaveEditor -c Release -r win-x64
 ## Build
 
 Requires Visual Studio 2019 or later with the "Desktop development with C++"
-workload:
+workload (the second line builds `tools\swat2-patch.exe`):
 
 ```bat
 src\ddraw\build.bat "<game folder>"
+src\patcher\build.bat
 ```
 
 This builds `ddraw.dll` into the repository root and, if a folder is given,

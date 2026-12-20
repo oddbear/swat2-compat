@@ -23,3 +23,6 @@
 # .NET build output
 bin/
 obj/
+
+# Built programs (published as release assets)
+/tools/*.exe
