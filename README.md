@@ -70,12 +70,21 @@ edits a saved game (`save\*.ssg`) from either campaign:
   incarcerated, maimed, deceased, health (30 or less is "disabled"); pay,
   age; hand gun, automatic rifle, sniper rifle, grenade, explosives, booby
   trap and hand-to-hand skills
+- gear, for one unit or many at once: select units in the list (Ctrl or
+  Shift for several, or "Select all shown" after a search such as
+  `Available`), pick a kind of item and press Give or Take away. The kinds
+  are the items found in your saves (weapons, body armor, gas masks,
+  grenades, tools). Single items can be taken away in the unit's gear list.
 
 "Reinstate" clears every status that keeps a unit from missions and restores
 full health; "Reinstate all" does it for everyone. Open a save, change it,
-press Save. The first save keeps the original as `<name>.ssg.bak`. Only
-fixed-size values are changed in place, so the file keeps its size and
-everything else is left as it was. Load the save in the game afterwards.
+press Save. The first save keeps the original as `<name>.ssg.bak`. Load the
+save in the game afterwards.
+
+Values are changed in place. Gear changes rewrite the file: new items are
+added to the save's item list with their own ids, and the references after
+it are renumbered. The editor reads the whole file first; if any part of it
+is not understood, gear can't be edited in that save.
 
 To build it: `dotnet publish tools\SaveEditor -c Release -r win-x64
 --self-contained -p:PublishSingleFile=true` (.NET 10 SDK).

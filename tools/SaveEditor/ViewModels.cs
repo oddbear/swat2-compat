@@ -20,6 +20,9 @@ public sealed class OfficerViewModel : Observable
     public OfficerViewModel(Officer officer, Action onChanged) { o = officer; changed = onChanged; }
 
     public string Name => o.Name;
+    internal Officer Model => o;
+    public IReadOnlyList<GearItem> Gear => o.Gear;
+    public bool HasNoGear => o.Gear.Count == 0;
     public bool IsTerrorist => o.IsTerrorist;
     public bool IsSwat => !o.IsTerrorist;
     public string Status => o.Status;
@@ -79,6 +82,9 @@ public sealed class MainViewModel : Observable
     OfficerViewModel? selected;
     string message = "Open a saved game (File: Open save).";
     List<OfficerViewModel> all = new();
+    List<OfficerViewModel> selection = new();
+    GearKind? selectedKind;
+    decimal? gearCount = 1;
 
     public ObservableCollection<OfficerViewModel> Officers { get; } = new();
 
@@ -108,13 +114,88 @@ public sealed class MainViewModel : Observable
         var s = new SaveGame(path);
         save = s;
         all = s.Officers.Select(o => new OfficerViewModel(o, Changed)).ToList();
+        selection = new();
         ApplyFilter();
         Selected = Officers.FirstOrDefault(o => o.HasProblem) ?? Officers.FirstOrDefault();
+        GearKinds.Clear();
+        if (s.CanEditGear) foreach (var k in s.CollectGearKinds()) GearKinds.Add(k);
+        SelectedKind = GearKinds.FirstOrDefault();
         int problems = all.Count(o => o.HasProblem);
-        Message = s.HasFunds
+        Message = (s.HasFunds
             ? $"Loaded. {problems} of the {UnitsLabel} not available."
-            : $"Loaded. Funds were not found in this save, so they can't be edited. {problems} of the {UnitsLabel} not available.";
+            : $"Loaded. Funds were not found in this save, so they can't be edited. {problems} of the {UnitsLabel} not available.")
+            + (s.GearProblem != null ? " " + s.GearProblem : "");
         RaiseAll();
+    }
+
+    // ----- Gear -----
+    public ObservableCollection<GearKind> GearKinds { get; } = new();
+    public bool CanEditGear => save?.CanEditGear == true;
+    public GearKind? SelectedKind { get => selectedKind; set { selectedKind = value; Raise(); } }
+    public decimal? GearCount { get => gearCount; set { gearCount = value; Raise(); } }
+    public string GearTargetLabel => Targets.Count switch
+    {
+        0 => "Gear: select units first",
+        1 => $"Gear for {Targets[0].Name}",
+        var n => $"Gear for {n} selected",
+    };
+
+    /// <summary>The units the gear buttons act on: the selection in the list.</summary>
+    List<OfficerViewModel> Targets => selection.Count > 0 ? selection : (selected != null ? new() { selected } : new());
+
+    /// <summary>Asks the window to select these units again after the list was rebuilt.</summary>
+    public event Action<IReadOnlyList<OfficerViewModel>>? SelectionRebuilt;
+
+    public void SetSelection(IEnumerable<OfficerViewModel> units)
+    {
+        selection = units.ToList();
+        Raise(nameof(GearTargetLabel));
+    }
+
+    public void GiveGear()
+    {
+        if (save == null || selectedKind == null) return;
+        var targets = Targets;
+        if (targets.Count == 0) { Message = "Select one or more units first (Ctrl or Shift for several)."; return; }
+        int n = (int)(gearCount ?? 1);
+        GearChange(() => save.AddGear(targets.Select(t => t.Model), selectedKind, n));
+        Message = $"Gave {n} × {selectedKind.Name} to {targets.Count} of the {UnitsLabel}. Save to keep the change.";
+    }
+
+    public void TakeGear()
+    {
+        if (save == null || selectedKind == null) return;
+        var targets = Targets;
+        if (targets.Count == 0) { Message = "Select one or more units first (Ctrl or Shift for several)."; return; }
+        int removed = 0;
+        GearChange(() => removed = save.RemoveGear(targets.Select(t => t.Model), selectedKind.Name, (int)(gearCount ?? 1)));
+        Message = removed == 0 ? $"None of the selected units has {selectedKind.Name}."
+                               : $"Took away {removed} × {selectedKind.Name}. Save to keep the change.";
+    }
+
+    public void RemoveGearAt(OfficerViewModel unit, int position)
+    {
+        if (save == null) return;
+        GearChange(() => save.RemoveGearAt(unit.Model, position));
+    }
+
+    /// <summary>A gear change rewrites the save, so the unit list is built again, keeping the selection.</summary>
+    void GearChange(Action change)
+    {
+        if (save == null) return;
+        var order = all.Select((u, i) => (u, i)).ToDictionary(x => x.u, x => x.i);
+        var keepSel = selection.Where(order.ContainsKey).Select(u => order[u]).ToList();
+        int? keepCurrent = selected != null && order.TryGetValue(selected, out var ci) ? ci : null;
+        try { change(); }
+        catch (Exception e) { Message = "The gear could not be changed: " + e.Message; }
+        all = save.Officers.Select(o => new OfficerViewModel(o, Changed)).ToList();
+        selected = null;
+        ApplyFilter();
+        Selected = keepCurrent is int c && c < all.Count && Officers.Contains(all[c]) ? all[c] : Officers.FirstOrDefault();
+        selection = keepSel.Where(i => i < all.Count).Select(i => all[i]).Where(Officers.Contains).ToList();
+        SelectionRebuilt?.Invoke(selection);
+        Raise(nameof(GearTargetLabel));
+        Changed();
     }
 
     public string? Write()

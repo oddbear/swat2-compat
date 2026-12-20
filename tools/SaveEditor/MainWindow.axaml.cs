@@ -15,7 +15,7 @@ public static class Converters
 public partial class MainWindow : Window
 {
     readonly MainViewModel vm = new();
-    bool closingConfirmed;
+    bool closingConfirmed, restoring;
 
     public MainWindow() : this(Array.Empty<string>()) { }
 
@@ -23,6 +23,16 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         DataContext = vm;
+        vm.SelectionRebuilt += units =>
+        {
+            restoring = true;
+            UnitList.SelectedItems?.Clear();
+            foreach (var u in units) UnitList.SelectedItems?.Add(u);
+            if (vm.Selected != null && UnitList.SelectedItems?.Contains(vm.Selected) != true && units.Count == 0)
+                UnitList.SelectedItem = vm.Selected;
+            restoring = false;
+            vm.SetSelection(UnitList.SelectedItems?.Cast<OfficerViewModel>() ?? Enumerable.Empty<OfficerViewModel>());
+        };
         if (args.Length > 0 && File.Exists(args[0])) TryLoad(args[0]);
     }
 
@@ -69,6 +79,25 @@ public partial class MainWindow : Window
             vm.Message = "Note: SWAT 2 is running. Load the save again in the game to see the changes.";
         try { vm.Write(); }
         catch (Exception ex) { vm.Message = "Could not save: " + ex.Message; }
+    }
+
+    void OnUnitSelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (restoring) return;
+        vm.SetSelection(UnitList.SelectedItems?.Cast<OfficerViewModel>() ?? Enumerable.Empty<OfficerViewModel>());
+    }
+    void OnSelectAll(object? sender, RoutedEventArgs e) => UnitList.SelectAll();
+    void OnSelectNone(object? sender, RoutedEventArgs e)
+    {
+        var keep = vm.Selected;
+        UnitList.SelectedItems?.Clear();
+        if (keep != null) UnitList.SelectedItem = keep;
+    }
+    void OnGiveGear(object? sender, RoutedEventArgs e) => vm.GiveGear();
+    void OnTakeGear(object? sender, RoutedEventArgs e) => vm.TakeGear();
+    void OnRemoveGearItem(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: int pos } && vm.Selected is { } unit) vm.RemoveGearAt(unit, pos);
     }
 
     void OnReinstate(object? sender, RoutedEventArgs e) => vm.Selected?.Reinstate();

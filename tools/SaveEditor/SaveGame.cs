@@ -16,12 +16,12 @@ namespace Swat2SaveEditor;
 /// sometimes health), whose current value is in the second block. Reads use
 /// the current value; writes go to the first block and, when overridden, the
 /// second too.
-/// Only fixed-size values are changed, so the file keeps its exact size and
-/// every other byte stays as it was.
+/// Values are changed in place; every other byte stays as it was. Gear
+/// changes (Gear.cs) rewrite the file.
 /// </summary>
 public enum Campaign { Swat, Terrorist }
 
-public sealed class SaveGame
+public sealed partial class SaveGame
 {
     public const int OfficerPropertyCount = 91;
     // Terrorists use the first 79 properties of the same layout.
@@ -44,40 +44,50 @@ public sealed class SaveGame
     public IReadOnlyList<Officer> Officers => officers;
     public bool IsModified { get; private set; }
 
-    readonly byte[] data;
-    readonly int fundsOffset = -1;
+    byte[] data;
+    int fundsOffset = -1;
     readonly List<Officer> officers = new();
+    int nameEnd;
 
     public SaveGame(string path)
     {
         Path = path;
         data = File.ReadAllBytes(path);
+        Parse();
+        Name = Encoding.Latin1.GetString(data, 5, data[4]);
+        Campaign = BitConverter.ToInt32(data, nameEnd) == 1 ? Campaign.Swat : Campaign.Terrorist;
+        MissionNumber = BitConverter.ToInt32(data, nameEnd + 4);
+    }
+
+    /// <summary>Reads the structure of the current bytes (again after a gear change).</summary>
+    void Parse()
+    {
         if (data.Length < 300 || BitConverter.ToInt32(data, 0) != 9)
             throw new InvalidDataException("This is not a SWAT 2 saved game (unknown file version).");
 
         int nameLen = data[4];
         if (nameLen == 0xFF) throw new InvalidDataException("Unexpected save name format.");
-        Name = Encoding.Latin1.GetString(data, 5, nameLen);
-        int nameEnd = 5 + nameLen;
+        nameEnd = 5 + nameLen;
         if (nameEnd + 8 > data.Length) throw new InvalidDataException("The save is too short.");
         // After the name: the campaign (1 = SWAT, 0 = terrorist), then the mission number.
-        Campaign = BitConverter.ToInt32(data, nameEnd) switch
+        var campaign = BitConverter.ToInt32(data, nameEnd) switch
         {
             1 => Campaign.Swat,
             0 => Campaign.Terrorist,
             var c => throw new InvalidDataException($"Unknown campaign ({c}) in this save."),
         };
-        MissionNumber = BitConverter.ToInt32(data, nameEnd + 4);
 
+        fundsOffset = -1;
         if (nameEnd + FirstObjectAfterName + FirstObjectTag.Length <= data.Length &&
             data.AsSpan(nameEnd + FirstObjectAfterName, FirstObjectTag.Length).SequenceEqual(FirstObjectTag))
             fundsOffset = nameEnd + FundsAfterName;
 
-        FindOfficers();
+        FindOfficers(campaign);
         if (officers.Count == 0)
-            throw new InvalidDataException(Campaign == Campaign.Swat
+            throw new InvalidDataException(campaign == Campaign.Swat
                 ? "No SWAT officers found in this save."
                 : "No Five Eyes members found in this save.");
+        ReadStructure();
     }
 
     public int Funds
@@ -113,6 +123,7 @@ public sealed class SaveGame
     // ---------------------------------------------------------------------
     internal sealed class Table
     {
+        public int Start;
         public int Count;
         public byte[] Types = Array.Empty<byte>();
         public int[] Offsets = Array.Empty<int>();
@@ -122,8 +133,9 @@ public sealed class SaveGame
         public Dictionary<int, string> Strings = new();
     }
 
-    void FindOfficers()
+    void FindOfficers(Campaign campaign)
     {
+        officers.Clear();
         int pos = 0;
         while (pos < data.Length - 32)
         {
@@ -134,9 +146,9 @@ public sealed class SaveGame
                 // SWAT campaign: the officers. Terrorist campaign: the characters
                 // marked as Five Eyes members (property 0 = 1); the file also holds
                 // the SWAT officers and everyone else in the missions, left alone.
-                if (Campaign == Campaign.Swat && t.Count == OfficerPropertyCount)
+                if (campaign == Campaign.Swat && t.Count == OfficerPropertyCount)
                     officers.Add(new Officer(this, t, false));
-                else if (Campaign == Campaign.Terrorist && t.Count == TerroristPropertyCount)
+                else if (campaign == Campaign.Terrorist && t.Count == TerroristPropertyCount)
                 {
                     var o = new Officer(this, t, true);
                     if (o.Get(Officer.PKind) == 1) officers.Add(o);
@@ -158,7 +170,7 @@ public sealed class SaveGame
     // Header: u32, u32, u8, u8 count, u32 dataSize, u8, u32, u8, u32 (24 bytes);
     // then types[count], offsets[count] (u32), flags[count], count*2 bytes,
     // two value blocks of dataSize bytes, then the string properties.
-    Table? TryReadTable(int s, out int end)
+    internal Table? TryReadTable(int s, out int end)
     {
         end = s;
         if (s + 24 > data.Length) return null;
@@ -182,7 +194,7 @@ public sealed class SaveGame
         o += 4 * count;
         var flags = data.AsSpan(o, count).ToArray();
         o += count + 2 * count;
-        var t = new Table { Count = count, Types = types, Offsets = offs, ValuesOffset = o, DataSize = size, Flags = flags };
+        var t = new Table { Start = s, Count = count, Types = types, Offsets = offs, ValuesOffset = o, DataSize = size, Flags = flags };
         o += 2 * size;
         for (int i = 0; i < count; i++)
         {
@@ -196,7 +208,7 @@ public sealed class SaveGame
         return t;
     }
 
-    bool TryReadCString(ref int o, out string s)
+    internal bool TryReadCString(ref int o, out string s)
     {
         s = "";
         if (o >= data.Length) return false;
@@ -251,6 +263,9 @@ public sealed class Officer
 
     public bool IsTerrorist { get; }
     public string Name => table.Strings.TryGetValue(PName, out var n) ? n : "?";
+    internal int TableStart => table.Start;
+    /// <summary>The unit's gear, in the order the save lists it.</summary>
+    public IReadOnlyList<GearItem> Gear => save.GearOf(this);
 
     public int Get(int p)
     {
