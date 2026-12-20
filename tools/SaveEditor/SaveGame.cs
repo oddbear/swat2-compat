@@ -11,7 +11,11 @@ namespace Swat2SaveEditor;
 /// The file is an MFC archive. Officers and terrorists are units whose data
 /// lives in a TileEngine CDataObject "property table": a list of property
 /// types (0 = int32, 1 = string, 2 = uint16, 3 = byte) and offsets, followed
-/// by two copies of a fixed-size value block; the game reads the first copy.
+/// by two fixed-size value blocks. The first holds every value; a per-property
+/// flag marks the values the game has overridden during the campaign (status,
+/// sometimes health), whose current value is in the second block. Reads use
+/// the current value; writes go to the first block and, when overridden, the
+/// second too.
 /// Only fixed-size values are changed, so the file keeps its exact size and
 /// every other byte stays as it was.
 /// </summary>
@@ -112,7 +116,9 @@ public sealed class SaveGame
         public int Count;
         public byte[] Types = Array.Empty<byte>();
         public int[] Offsets = Array.Empty<int>();
-        public int ValuesOffset;      // first value block (the one the game reads)
+        public int ValuesOffset;      // first value block
+        public int DataSize;          // the second block follows the first
+        public byte[] Flags = Array.Empty<byte>();  // 1: overridden, current value in the second block
         public Dictionary<int, string> Strings = new();
     }
 
@@ -176,13 +182,14 @@ public sealed class SaveGame
         o += 4 * count;
         var flags = data.AsSpan(o, count).ToArray();
         o += count + 2 * count;
-        var t = new Table { Count = count, Types = types, Offsets = offs, ValuesOffset = o };
+        var t = new Table { Count = count, Types = types, Offsets = offs, ValuesOffset = o, DataSize = size, Flags = flags };
         o += 2 * size;
         for (int i = 0; i < count; i++)
         {
             if (types[i] != 1) continue;
             if (!TryReadCString(ref o, out var str)) return null;
-            if (flags[i] != 0 && !TryReadCString(ref o, out _)) return null;
+            // An overridden string is followed by its current value.
+            if (flags[i] != 0 && !TryReadCString(ref o, out str)) return null;
             t.Strings[i] = str;
         }
         end = o;
@@ -249,6 +256,7 @@ public sealed class Officer
     {
         if (p < 0 || p >= table.Count) throw new ArgumentOutOfRangeException(nameof(p));
         int o = table.ValuesOffset + table.Offsets[p];
+        if (table.Flags[p] != 0) o += table.DataSize;
         var d = save.Bytes;
         return table.Types[p] switch
         {
@@ -263,6 +271,13 @@ public sealed class Officer
     {
         if (Get(p) == value) return;
         int o = table.ValuesOffset + table.Offsets[p];
+        Write(o, p, value);
+        if (table.Flags[p] != 0) Write(o + table.DataSize, p, value);
+        save.MarkModified();
+    }
+
+    void Write(int o, int p, int value)
+    {
         var d = save.Bytes;
         switch (table.Types[p])
         {
@@ -271,7 +286,6 @@ public sealed class Officer
             case 3: d[o] = (byte)Math.Clamp(value, 0, 255); break;
             default: throw new InvalidOperationException("String properties are not editable.");
         }
-        save.MarkModified();
     }
 
     public bool IsDeceased => Get(PDeceased) != 0 || Get(PHealth) == 0;
