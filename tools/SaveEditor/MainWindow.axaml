@@ -31,9 +31,9 @@
       <TextBlock Grid.Column="3" Text="Funds ($)" Classes="label" IsVisible="{Binding HasFunds}" />
       <NumericUpDown Grid.Column="4" Value="{Binding Funds}" Maximum="100000000" Increment="1000" MinWidth="170"
                      IsVisible="{Binding HasFunds}" />
-      <Button Grid.Column="5" Content="Reinstate all officers" Click="OnReinstateAll" Margin="12,0,0,0"
+      <Button Grid.Column="5" Content="Reinstate all" Click="OnReinstateAll" Margin="12,0,0,0"
               IsEnabled="{Binding IsLoaded}"
-              ToolTip.Tip="Clears suspension, recovery, termination and death for every officer, and restores full health." />
+              ToolTip.Tip="Clears every status that keeps a unit from missions, for everyone, and restores full health." />
     </Grid>
 
     <Border DockPanel.Dock="Bottom" Padding="0,8,0,0">
@@ -61,48 +61,66 @@
       <ScrollViewer Grid.Column="2" IsVisible="{Binding HasSelection}">
         <StackPanel DataContext="{Binding Selected}" x:DataType="local:OfficerViewModel" Margin="0,0,12,0">
           <DockPanel>
-            <Button DockPanel.Dock="Right" Content="Reinstate officer" Click="OnReinstate"
-                    ToolTip.Tip="Clears suspension, recovery, termination and death, and restores full health." />
+            <Button DockPanel.Dock="Right" Content="Reinstate" Click="OnReinstate"
+                    ToolTip.Tip="Clears every status that keeps this unit from missions, and restores full health." />
             <TextBlock Text="{Binding Name}" FontSize="22" FontWeight="SemiBold" VerticalAlignment="Center" />
           </DockPanel>
           <TextBlock Text="{Binding Status}" Opacity="0.8" Margin="0,2,0,0" />
 
           <TextBlock Classes="h" Text="Status" />
-          <Grid ColumnDefinitions="Auto,Auto,32,Auto,Auto" RowDefinitions="Auto,Auto,Auto" RowSpacing="6">
+          <!-- SWAT officers -->
+          <Grid IsVisible="{Binding IsSwat}" ColumnDefinitions="Auto,Auto,32,Auto,Auto" RowDefinitions="Auto,Auto,Auto" RowSpacing="6">
             <TextBlock Classes="label" Text="Suspended (0 = no)" />
             <NumericUpDown Grid.Column="1" Value="{Binding Suspended}" Maximum="255" />
             <TextBlock Grid.Column="3" Classes="label" Text="Recuperating (0 = no)" />
             <NumericUpDown Grid.Column="4" Value="{Binding Recuperating}" Maximum="255" />
             <CheckBox Grid.Row="1" Grid.ColumnSpan="2" Content="Terminated" IsChecked="{Binding Terminated}" />
             <CheckBox Grid.Row="1" Grid.Column="3" Grid.ColumnSpan="2" Content="Deceased" IsChecked="{Binding Deceased}" />
-            <TextBlock Grid.Row="2" Classes="label" Text="Health (%)" />
-            <NumericUpDown Grid.Row="2" Grid.Column="1" Value="{Binding Health}" Maximum="100" />
+            <CheckBox Grid.Row="2" Grid.ColumnSpan="2" Content="Arrested" IsChecked="{Binding Arrested}" />
+          </Grid>
+          <!-- Five Eyes members -->
+          <Grid IsVisible="{Binding IsTerrorist}" ColumnDefinitions="Auto,Auto,32,Auto,Auto" RowDefinitions="Auto,Auto,Auto" RowSpacing="6">
+            <TextBlock Classes="label" Text="Isolated (0 = no)" />
+            <NumericUpDown Grid.Column="1" Value="{Binding Suspended}" Maximum="255" />
+            <TextBlock Grid.Column="3" Classes="label" Text="Recuperating (0 = no)" />
+            <NumericUpDown Grid.Column="4" Value="{Binding Recuperating}" Maximum="255" />
+            <CheckBox Grid.Row="1" Grid.ColumnSpan="2" Content="Incarcerated" IsChecked="{Binding Arrested}" />
+            <CheckBox Grid.Row="1" Grid.Column="3" Grid.ColumnSpan="2" Content="Maimed" IsChecked="{Binding Terminated}" />
+            <CheckBox Grid.Row="2" Grid.ColumnSpan="2" Content="Deceased" IsChecked="{Binding Deceased}" />
+          </Grid>
+          <Grid ColumnDefinitions="Auto,Auto,Auto" Margin="0,6,0,0">
+            <TextBlock Classes="label" Text="Health (%)" />
+            <NumericUpDown Grid.Column="1" Value="{Binding Health}" Maximum="100" />
+            <TextBlock Grid.Column="2" Text="30 or less: disabled" Opacity="0.6" Margin="12,0,0,0" VerticalAlignment="Center"
+                       IsVisible="{Binding IsTerrorist}" />
           </Grid>
 
           <TextBlock Classes="h" Text="Personnel" />
           <Grid ColumnDefinitions="Auto,Auto,32,Auto,Auto" RowDefinitions="Auto,Auto" RowSpacing="6">
-            <TextBlock Classes="label" Text="Hazard pay ($)" />
+            <TextBlock Classes="label" Text="Pay ($)" />
             <NumericUpDown Grid.Column="1" Value="{Binding HazardPay}" Maximum="65535" Increment="50" />
             <TextBlock Grid.Column="3" Classes="label" Text="Age" />
             <NumericUpDown Grid.Column="4" Value="{Binding Age}" Maximum="99" />
-            <TextBlock Grid.Row="1" Classes="label" Text="Years of service" />
-            <NumericUpDown Grid.Row="1" Grid.Column="1" Value="{Binding Years}" Maximum="60" />
+            <TextBlock Grid.Row="1" Classes="label" Text="Years of service" IsVisible="{Binding IsSwat}" />
+            <NumericUpDown Grid.Row="1" Grid.Column="1" Value="{Binding Years}" Maximum="60" IsVisible="{Binding IsSwat}" />
           </Grid>
 
           <TextBlock Classes="h" Text="Marksmanship (%)" />
           <Grid ColumnDefinitions="Auto,Auto,32,Auto,Auto" RowDefinitions="Auto,Auto" RowSpacing="6">
-            <TextBlock Classes="label" Text="Colt 1911" />
+            <TextBlock Classes="label" Text="Colt 1911" IsVisible="{Binding IsSwat}" />
+            <TextBlock Classes="label" Text="Hand gun" IsVisible="{Binding IsTerrorist}" />
             <NumericUpDown Grid.Column="1" Value="{Binding Colt}" Maximum="100" />
-            <TextBlock Grid.Column="3" Classes="label" Text="MP5" />
+            <TextBlock Grid.Column="3" Classes="label" Text="MP5" IsVisible="{Binding IsSwat}" />
+            <TextBlock Grid.Column="3" Classes="label" Text="Automatic rifle" IsVisible="{Binding IsTerrorist}" />
             <NumericUpDown Grid.Column="4" Value="{Binding Mp5}" Maximum="100" />
-            <TextBlock Grid.Row="1" Classes="label" Text="Shotgun" />
-            <NumericUpDown Grid.Row="1" Grid.Column="1" Value="{Binding Shotgun}" Maximum="100" />
-            <TextBlock Grid.Row="1" Grid.Column="3" Classes="label" Text="Sniper rifle" />
-            <NumericUpDown Grid.Row="1" Grid.Column="4" Value="{Binding SniperRifle}" Maximum="100" />
+            <TextBlock Grid.Row="1" Classes="label" Text="Sniper rifle" />
+            <NumericUpDown Grid.Row="1" Grid.Column="1" Value="{Binding SniperRifle}" Maximum="100" />
+            <TextBlock Grid.Row="1" Grid.Column="3" Classes="label" Text="Shotgun" IsVisible="{Binding IsSwat}" />
+            <NumericUpDown Grid.Row="1" Grid.Column="4" Value="{Binding Shotgun}" Maximum="100" IsVisible="{Binding IsSwat}" />
           </Grid>
 
           <TextBlock Classes="h" Text="Cross-training (%)" />
-          <Grid ColumnDefinitions="Auto,Auto,32,Auto,Auto" RowDefinitions="Auto,Auto,Auto" RowSpacing="6">
+          <Grid IsVisible="{Binding IsSwat}" ColumnDefinitions="Auto,Auto,32,Auto,Auto" RowDefinitions="Auto,Auto,Auto" RowSpacing="6">
             <TextBlock Classes="label" Text="Dynamic entry" />
             <NumericUpDown Grid.Column="1" Value="{Binding DynamicEntry}" Maximum="100" />
             <TextBlock Grid.Column="3" Classes="label" Text="Tear gas" />
@@ -114,15 +132,27 @@
             <TextBlock Grid.Row="2" Classes="label" Text="First aid" />
             <NumericUpDown Grid.Row="2" Grid.Column="1" Value="{Binding FirstAid}" Maximum="100" />
           </Grid>
+          <Grid IsVisible="{Binding IsTerrorist}" ColumnDefinitions="Auto,Auto,32,Auto,Auto" RowDefinitions="Auto,Auto" RowSpacing="6">
+            <TextBlock Classes="label" Text="Grenade" />
+            <NumericUpDown Grid.Column="1" Value="{Binding Grenade}" Maximum="100" />
+            <TextBlock Grid.Column="3" Classes="label" Text="Explosives" />
+            <NumericUpDown Grid.Column="4" Value="{Binding Explosives}" Maximum="100" />
+            <TextBlock Grid.Row="1" Classes="label" Text="Booby trap" />
+            <NumericUpDown Grid.Row="1" Grid.Column="1" Value="{Binding BoobyTrap}" Maximum="100" />
+            <TextBlock Grid.Row="1" Grid.Column="3" Classes="label" Text="Hand-to-hand" />
+            <NumericUpDown Grid.Row="1" Grid.Column="4" Value="{Binding HandToHand}" Maximum="100" />
+          </Grid>
 
-          <TextBlock Classes="h" Text="Certifications" />
-          <WrapPanel>
-            <CheckBox Content="Element leader" IsChecked="{Binding CertLeader}" Margin="0,0,16,0" />
-            <CheckBox Content="Sniper" IsChecked="{Binding CertSniper}" Margin="0,0,16,0" />
-            <CheckBox Content="Explosives" IsChecked="{Binding CertExplosives}" Margin="0,0,16,0" />
-            <CheckBox Content="EMT" IsChecked="{Binding CertEmt}" Margin="0,0,16,0" />
-            <CheckBox Content="K9" IsChecked="{Binding CertK9}" />
-          </WrapPanel>
+          <StackPanel IsVisible="{Binding IsSwat}">
+            <TextBlock Classes="h" Text="Certifications" />
+            <WrapPanel>
+              <CheckBox Content="Element leader" IsChecked="{Binding CertLeader}" Margin="0,0,16,0" />
+              <CheckBox Content="Sniper" IsChecked="{Binding CertSniper}" Margin="0,0,16,0" />
+              <CheckBox Content="Explosives" IsChecked="{Binding CertExplosives}" Margin="0,0,16,0" />
+              <CheckBox Content="EMT" IsChecked="{Binding CertEmt}" Margin="0,0,16,0" />
+              <CheckBox Content="K9" IsChecked="{Binding CertK9}" />
+            </WrapPanel>
+          </StackPanel>
         </StackPanel>
       </ScrollViewer>
     </Grid>

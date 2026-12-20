@@ -8,7 +8,7 @@
     <RootNamespace>Swat2SaveEditor</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Product>SWAT 2 Save Editor</Product>
   </PropertyGroup>
   <ItemGroup>

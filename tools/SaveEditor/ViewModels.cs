@@ -20,6 +20,8 @@ public sealed class OfficerViewModel : Observable
     public OfficerViewModel(Officer officer, Action onChanged) { o = officer; changed = onChanged; }
 
     public string Name => o.Name;
+    public bool IsTerrorist => o.IsTerrorist;
+    public bool IsSwat => !o.IsTerrorist;
     public string Status => o.Status;
     public bool HasProblem => o.Status != "Available";
 
@@ -37,25 +39,31 @@ public sealed class OfficerViewModel : Observable
     public decimal? Health { get => G(Officer.PHealth); set => S(Officer.PHealth, value); }
     public decimal? HazardPay { get => G(Officer.PHazardPay); set => S(Officer.PHazardPay, value); }
     public decimal? Age { get => G(Officer.PAge); set => S(Officer.PAge, value); }
-    public decimal? Years { get => G(Officer.PYears); set => S(Officer.PYears, value); }
+    public decimal? Years { get => IsSwat ? G(Officer.PYears) : null; set { if (IsSwat) S(Officer.PYears, value); } }
 
     public decimal? Colt { get => G(Officer.PColt); set => S(Officer.PColt, value); }
     public decimal? Mp5 { get => G(Officer.PMp5); set => S(Officer.PMp5, value); }
-    public decimal? Shotgun { get => G(Officer.PShotgun); set => S(Officer.PShotgun, value); }
+    public decimal? Shotgun { get => IsSwat ? G(Officer.PShotgun) : null; set { if (IsSwat) S(Officer.PShotgun, value); } }
     public decimal? SniperRifle { get => G(Officer.PSniperRifle); set => S(Officer.PSniperRifle, value); }
-    public decimal? DynamicEntry { get => G(Officer.PDynamicEntry); set => S(Officer.PDynamicEntry, value); }
-    public decimal? TearGas { get => G(Officer.PTearGas); set => S(Officer.PTearGas, value); }
-    public decimal? Rappelling { get => G(Officer.PRappelling); set => S(Officer.PRappelling, value); }
+    public decimal? DynamicEntry { get => IsSwat ? G(Officer.PDynamicEntry) : null; set { if (IsSwat) S(Officer.PDynamicEntry, value); } }
+    public decimal? TearGas { get => IsSwat ? G(Officer.PTearGas) : null; set { if (IsSwat) S(Officer.PTearGas, value); } }
+    public decimal? Rappelling { get => IsSwat ? G(Officer.PRappelling) : null; set { if (IsSwat) S(Officer.PRappelling, value); } }
     public decimal? HandToHand { get => G(Officer.PHandToHand); set => S(Officer.PHandToHand, value); }
-    public decimal? FirstAid { get => G(Officer.PFirstAid); set => S(Officer.PFirstAid, value); }
+    public decimal? FirstAid { get => IsSwat ? G(Officer.PFirstAid) : null; set { if (IsSwat) S(Officer.PFirstAid, value); } }
 
-    public bool CertLeader { get => B(Officer.PCertLeader); set => SB(Officer.PCertLeader, value); }
-    public bool CertSniper { get => B(Officer.PCertSniper); set => SB(Officer.PCertSniper, value); }
-    public bool CertExplosives { get => B(Officer.PCertExplosives); set => SB(Officer.PCertExplosives, value); }
-    public bool CertEmt { get => B(Officer.PCertEmt); set => SB(Officer.PCertEmt, value); }
-    public bool CertK9 { get => B(Officer.PCertK9); set => SB(Officer.PCertK9, value); }
+    public bool CertLeader { get => IsSwat && B(Officer.PCertLeader); set { if (IsSwat) SB(Officer.PCertLeader, value); } }
+    public bool CertSniper { get => IsSwat && B(Officer.PCertSniper); set { if (IsSwat) SB(Officer.PCertSniper, value); } }
+    public bool CertExplosives { get => IsSwat && B(Officer.PCertExplosives); set { if (IsSwat) SB(Officer.PCertExplosives, value); } }
+    public bool CertEmt { get => IsSwat && B(Officer.PCertEmt); set { if (IsSwat) SB(Officer.PCertEmt, value); } }
+    public bool CertK9 { get => IsSwat && B(Officer.PCertK9); set { if (IsSwat) SB(Officer.PCertK9, value); } }
 
     public decimal? Suspended { get => G(Officer.PSuspended); set => S(Officer.PSuspended, value); }
+    public bool Arrested { get => B(Officer.PArrested); set => SB(Officer.PArrested, value); }
+
+    // Terrorist skills (properties 71-73 mean these in the terrorist campaign).
+    public decimal? Grenade { get => IsTerrorist ? G(Officer.PGrenade) : null; set { if (IsTerrorist) S(Officer.PGrenade, value); } }
+    public decimal? Explosives { get => IsTerrorist ? G(Officer.PExplosives) : null; set { if (IsTerrorist) S(Officer.PExplosives, value); } }
+    public decimal? BoobyTrap { get => IsTerrorist ? G(Officer.PBoobyTrap) : null; set { if (IsTerrorist) S(Officer.PBoobyTrap, value); } }
     public decimal? Recuperating { get => G(Officer.PRecuperating); set => S(Officer.PRecuperating, value); }
     public bool Terminated { get => B(Officer.PTerminated); set => SB(Officer.PTerminated, value); }
     public bool Deceased { get => B(Officer.PDeceased); set => SB(Officer.PDeceased, value); }
@@ -78,8 +86,10 @@ public sealed class MainViewModel : Observable
     public bool IsLoaded => save != null;
     public string Title => save == null ? "SWAT 2 Save Editor" :
         $"SWAT 2 Save Editor - {save.Name}{(save.IsModified ? " *" : "")}";
+    public bool IsTerroristCampaign => save?.Campaign == Campaign.Terrorist;
+    public string UnitsLabel => IsTerroristCampaign ? "Five Eyes members" : "officers";
     public string FileInfo => save == null ? "" :
-        $"{System.IO.Path.GetFileName(save.Path)}  ·  save \"{save.Name}\"  ·  mission {save.MissionNumber}  ·  {save.Officers.Count} officers";
+        $"{System.IO.Path.GetFileName(save.Path)}  ·  {(IsTerroristCampaign ? "terrorist" : "SWAT")} campaign  ·  mission {save.MissionNumber}  ·  {save.Officers.Count} {UnitsLabel}";
     public string Message { get => message; set { message = value; Raise(); } }
 
     public bool HasFunds => save?.HasFunds == true;
@@ -102,8 +112,8 @@ public sealed class MainViewModel : Observable
         Selected = Officers.FirstOrDefault(o => o.HasProblem) ?? Officers.FirstOrDefault();
         int problems = all.Count(o => o.HasProblem);
         Message = s.HasFunds
-            ? $"Loaded. {problems} officer(s) not available."
-            : $"Loaded. Funds were not found in this save, so they can't be edited. {problems} officer(s) not available.";
+            ? $"Loaded. {problems} of the {UnitsLabel} not available."
+            : $"Loaded. Funds were not found in this save, so they can't be edited. {problems} of the {UnitsLabel} not available.";
         RaiseAll();
     }
 
@@ -120,7 +130,7 @@ public sealed class MainViewModel : Observable
     {
         int n = 0;
         foreach (var o in all.Where(o => o.HasProblem)) { o.Reinstate(); n++; }
-        Message = n == 0 ? "Every officer is already available." : $"Reinstated {n} officer(s). Save to keep the change.";
+        Message = n == 0 ? $"All {UnitsLabel} are already available." : $"Reinstated {n} of the {UnitsLabel}. Save to keep the change.";
         ApplyFilter();
     }
 

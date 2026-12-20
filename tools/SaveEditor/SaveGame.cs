@@ -8,16 +8,20 @@ namespace Swat2SaveEditor;
 /// <summary>
 /// A SWAT 2 saved game (.ssg), edited in place.
 ///
-/// The file is an MFC archive. Officers are COfficerUnit objects whose data
+/// The file is an MFC archive. Officers and terrorists are units whose data
 /// lives in a TileEngine CDataObject "property table": a list of property
 /// types (0 = int32, 1 = string, 2 = uint16, 3 = byte) and offsets, followed
 /// by two copies of a fixed-size value block; the game reads the first copy.
 /// Only fixed-size values are changed, so the file keeps its exact size and
 /// every other byte stays as it was.
 /// </summary>
+public enum Campaign { Swat, Terrorist }
+
 public sealed class SaveGame
 {
     public const int OfficerPropertyCount = 91;
+    // Terrorists use the first 79 properties of the same layout.
+    public const int TerroristPropertyCount = 79;
     // Property types of a SWAT officer (one digit per property), as written by the game.
     const string OfficerTypes = "3311123333333333333333333333233333333333323333330033003313333333333333333333333333333333333";
 
@@ -30,6 +34,8 @@ public sealed class SaveGame
     public string Path { get; }
     public string Name { get; }
     public int MissionNumber { get; }
+    public Campaign Campaign { get; }
+    /// <summary>The units the player commands: SWAT officers, or the Five Eyes in the terrorist campaign.</summary>
     public bool HasFunds => fundsOffset >= 0;
     public IReadOnlyList<Officer> Officers => officers;
     public bool IsModified { get; private set; }
@@ -49,7 +55,15 @@ public sealed class SaveGame
         if (nameLen == 0xFF) throw new InvalidDataException("Unexpected save name format.");
         Name = Encoding.Latin1.GetString(data, 5, nameLen);
         int nameEnd = 5 + nameLen;
-        if (nameEnd + 8 <= data.Length) MissionNumber = BitConverter.ToInt32(data, nameEnd + 4);
+        if (nameEnd + 8 > data.Length) throw new InvalidDataException("The save is too short.");
+        // After the name: the campaign (1 = SWAT, 0 = terrorist), then the mission number.
+        Campaign = BitConverter.ToInt32(data, nameEnd) switch
+        {
+            1 => Campaign.Swat,
+            0 => Campaign.Terrorist,
+            var c => throw new InvalidDataException($"Unknown campaign ({c}) in this save."),
+        };
+        MissionNumber = BitConverter.ToInt32(data, nameEnd + 4);
 
         if (nameEnd + FirstObjectAfterName + FirstObjectTag.Length <= data.Length &&
             data.AsSpan(nameEnd + FirstObjectAfterName, FirstObjectTag.Length).SequenceEqual(FirstObjectTag))
@@ -57,7 +71,9 @@ public sealed class SaveGame
 
         FindOfficers();
         if (officers.Count == 0)
-            throw new InvalidDataException("No SWAT officers found in this save. Only SWAT campaign saves are supported.");
+            throw new InvalidDataException(Campaign == Campaign.Swat
+                ? "No SWAT officers found in this save."
+                : "No Five Eyes members found in this save.");
     }
 
     public int Funds
@@ -107,14 +123,26 @@ public sealed class SaveGame
         {
             var t = TryReadTable(pos, out int end);
             if (t == null) { pos++; continue; }
-            if (t.Count == OfficerPropertyCount && TypesMatch(t) && t.Strings.ContainsKey(Officer.PName))
-                officers.Add(new Officer(this, t));
+            if (TypesMatch(t) && t.Strings.ContainsKey(Officer.PName))
+            {
+                // SWAT campaign: the officers. Terrorist campaign: the characters
+                // marked as Five Eyes members (property 0 = 1); the file also holds
+                // the SWAT officers and everyone else in the missions, left alone.
+                if (Campaign == Campaign.Swat && t.Count == OfficerPropertyCount)
+                    officers.Add(new Officer(this, t, false));
+                else if (Campaign == Campaign.Terrorist && t.Count == TerroristPropertyCount)
+                {
+                    var o = new Officer(this, t, true);
+                    if (o.Get(Officer.PKind) == 1) officers.Add(o);
+                }
+            }
             pos = end;
         }
     }
 
     static bool TypesMatch(Table t)
     {
+        if (t.Count > OfficerTypes.Length) return false;
         for (int i = 0; i < t.Count; i++) if (t.Types[i] != OfficerTypes[i] - '0') return false;
         return true;
     }
@@ -183,25 +211,43 @@ public sealed class SaveGame
     }
 }
 
-/// <summary>One SWAT officer. Property numbers come from SWAT.exe's own use of them.</summary>
+/// <summary>
+/// One unit the player commands: a SWAT officer, or a Five Eyes member in the
+/// terrorist campaign. Property numbers come from SWAT.exe's own use of them
+/// (its roster columns, unit screen and the checks before assigning a unit).
+/// </summary>
 public sealed class Officer
 {
-    // Property numbers (CDataObject indices) used by the game.
-    public const int PHealth = 1, PName = 4, PHazardPay = 5, PAge = 6, PYears = 7;
-    public const int PColt = 8, PMp5 = 9, PShotgun = 10, PSniperRifle = 11, PHandToHand = 12, PFirstAid = 13;
-    public const int PRecuperating = 22, PDeceased = 24, PTerminated = 46, PSuspended = 59;
+    // Shared by officers and terrorists.
+    public const int PKind = 0, PHealth = 1, PName = 4, PHazardPay = 5, PAge = 6;
+    public const int PRecuperating = 22, PDeceased = 24, PTerminated = 46, PSuspended = 59, PArrested = 65;
+    public const int PHandGun = 8, PRifle = 9, PSniperRifle = 11, PHandToHand = 12;
+    // Officers only (in terrorists these numbers mean something else, or nothing shown).
+    public const int PYears = 7, PShotgun = 10, PFirstAid = 13;
     public const int PDynamicEntry = 71, PRappelling = 72, PTearGas = 73;
     public const int PCertLeader = 74, PCertSniper = 75, PCertExplosives = 76, PCertEmt = 77, PCertK9 = 78;
+    // Terrorists only.
+    public const int PGrenade = 71, PExplosives = 72, PBoobyTrap = 73;
+    // Aliases used by the officer screen.
+    public const int PColt = PHandGun, PMp5 = PRifle;
+
+    // The game shows a unit with health 1-30 as "Disabled" (terrorists).
+    public const int DisabledHealth = 30;
 
     readonly SaveGame save;
     readonly SaveGame.Table table;
 
-    internal Officer(SaveGame save, SaveGame.Table table) { this.save = save; this.table = table; }
+    internal Officer(SaveGame save, SaveGame.Table table, bool terrorist)
+    {
+        this.save = save; this.table = table; IsTerrorist = terrorist;
+    }
 
+    public bool IsTerrorist { get; }
     public string Name => table.Strings.TryGetValue(PName, out var n) ? n : "?";
 
     public int Get(int p)
     {
+        if (p < 0 || p >= table.Count) throw new ArgumentOutOfRangeException(nameof(p));
         int o = table.ValuesOffset + table.Offsets[p];
         var d = save.Bytes;
         return table.Types[p] switch
@@ -228,22 +274,39 @@ public sealed class Officer
         save.MarkModified();
     }
 
-    public bool IsSuspended => Get(PSuspended) != 0;
-    public bool IsRecuperating => Get(PRecuperating) != 0;
-    public bool IsTerminated => Get(PTerminated) != 0;
     public bool IsDeceased => Get(PDeceased) != 0 || Get(PHealth) == 0;
 
-    public string Status =>
-        IsDeceased ? "Deceased" : IsTerminated ? "Terminated" : IsSuspended ? "Suspended" :
-        IsRecuperating ? "Recuperating" : "Available";
+    /// <summary>The status as the game's roster shows it, in the order it checks them.</summary>
+    public string Status
+    {
+        get
+        {
+            if (IsDeceased) return "Deceased";
+            if (IsTerrorist)
+            {
+                if (Get(PArrested) != 0) return "Incarcerated";
+                if (Get(PTerminated) != 0) return "Maimed";
+                if (Get(PRecuperating) != 0) return "Recuperating";
+                if (Get(PSuspended) != 0) return "Isolated";
+                if (Get(PHealth) <= DisabledHealth) return "Disabled";
+                return "Available";
+            }
+            if (Get(PArrested) != 0) return "Arrested";
+            if (Get(PTerminated) != 0) return "Terminated";
+            if (Get(PRecuperating) != 0) return "Recuperating";
+            if (Get(PSuspended) != 0) return "Suspended";
+            return "Available";
+        }
+    }
 
-    /// <summary>Clears suspension, recovery, termination and death, and restores full health.</summary>
+    /// <summary>Clears every status that keeps the unit from missions, and restores full health.</summary>
     public void Reinstate()
     {
         Set(PSuspended, 0);
         Set(PRecuperating, 0);
         Set(PTerminated, 0);
         Set(PDeceased, 0);
+        Set(PArrested, 0);
         if (Get(PHealth) < 100) Set(PHealth, 100);
     }
 }

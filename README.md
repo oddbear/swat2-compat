@@ -60,18 +60,22 @@ record back and leaves your other settings alone. Saved games are not touched.
 ## Save editor
 
 `Swat2SaveEditor.exe` (on the releases page; source in `tools/SaveEditor`)
-edits a SWAT campaign save (`save\*.ssg`):
+edits a saved game (`save\*.ssg`) from either campaign:
 
 - campaign funds
-- officer status: suspended, recuperating, terminated, deceased, health
-  ("Reinstate officer" / "Reinstate all officers" clears all of these)
-- hazard pay, age, years of service
-- marksmanship, cross-training and certifications
+- SWAT campaign, the officers: suspended, recuperating, terminated, arrested,
+  deceased, health; pay, age, years of service; marksmanship, cross-training
+  and certifications
+- terrorist campaign, the Five Eyes members: isolated, recuperating,
+  incarcerated, maimed, deceased, health (30 or less is "disabled"); pay,
+  age; hand gun, automatic rifle, sniper rifle, grenade, explosives, booby
+  trap and hand-to-hand skills
 
-Open a save, change it, press Save. The first save keeps the original as
-`<name>.ssg.bak`. Only fixed-size values are changed in place, so the file
-keeps its size and everything else is left as it was. Load the save in the
-game afterwards. Terrorist campaign saves are not supported yet.
+"Reinstate" clears every status that keeps a unit from missions and restores
+full health; "Reinstate all" does it for everyone. Open a save, change it,
+press Save. The first save keeps the original as `<name>.ssg.bak`. Only
+fixed-size values are changed in place, so the file keeps its size and
+everything else is left as it was. Load the save in the game afterwards.
 
 To build it: `dotnet publish tools\SaveEditor -c Release -r win-x64
 --self-contained -p:PublishSingleFile=true` (.NET 10 SDK).
